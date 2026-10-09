@@ -40,6 +40,15 @@ class MoERoutingParams:
     mc2_mask: torch.Tensor | None
     apply_router_weight_on_input: bool
     log2phy: torch.Tensor | None = None
+    # Replica table ``[num_experts, max_replicas]`` (int32) of global physical
+    # ids, ``-1`` padded.  Present only when the real-time (Scheme A) dispatch
+    # ratio is enabled; drives the load-aware remap in ``fused_experts``.
+    replica_phys: torch.Tensor | None = None
+    # Predictive dispatch cycle ``[num_experts, cycle_len]`` (int32) of global
+    # physical ids, baked at EPLB algorithm time from the predicted load (Scheme
+    # B).  Present only when predictive dispatch is enabled; the remap is a pure
+    # gather with zero per-step collective and applies to prefill and decode.
+    dispatch_cycle: torch.Tensor | None = None
     # Precomputed activation scales from prepare stage for quantized dispatch.
     pertoken_scale: torch.Tensor | None = None
 

@@ -532,6 +532,7 @@ class NPUModelRunner(GPUModelRunner):
             # prefill with decode.
             self.eplb_pd_thresholds = self.max_num_reqs * self.uniform_decode_query_len
             self.eplb_heat_collection_status = True
+            self.realtime_dispatch_status = True
 
         # Input Batch
         # NOTE(Chen): Ideally, we should initialize the input batch inside
@@ -2307,6 +2308,7 @@ class NPUModelRunner(GPUModelRunner):
                 has_sinks=self._has_sinks,
                 input_ids=input_ids,
                 eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
+                realtime_dispatch_status=self.realtime_dispatch_status if self.dynamic_eplb else False,
             ),
             self.maybe_get_kv_connector_output(
                 scheduler_output,
@@ -3630,6 +3632,7 @@ class NPUModelRunner(GPUModelRunner):
                 has_sinks = self._has_sinks,
                 input_ids=input_ids,
                 eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
+                realtime_dispatch_status=self.realtime_dispatch_status if self.dynamic_eplb else False,
             ):
                 outputs = self._model_forward(
                     num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds
@@ -3705,6 +3708,12 @@ class NPUModelRunner(GPUModelRunner):
             self.eplb_updator.warm_up_eplb()
 
     def update_eplb_heat_collection_status(self, num_tokens_padded: int):
+        # Real-time token redistribution (Scheme A) is applied to prefill only:
+        # prefill carries large, bursty token loads where the dispatch ratio pays
+        # off, while decode must stay on the zero-communication static path.  This
+        # is deliberately independent of ``eplb_heat_collection_stage`` so the two
+        # features can be scoped differently.
+        self.realtime_dispatch_status = num_tokens_padded > self.eplb_pd_thresholds
         if self.eplb_heat_collection_stage == "prefill":
             # collect eplb heat for prefill requests.
             self.eplb_heat_collection_status = num_tokens_padded > self.eplb_pd_thresholds

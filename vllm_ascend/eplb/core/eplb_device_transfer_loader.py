@@ -34,6 +34,8 @@ class D2DExpertWeightLoader:
         self.comm_op_list = None
         self.updated_expert_map = None
         self.updated_log2phy_map = None
+        self.updated_replica_phys = None
+        self.updated_dispatch_cycle = None
         self.layer_id = -1  # layer id to be updated
         self.state = ExpertWeightUpdateState.WAITING
         self.recv_expert_list = []
@@ -82,6 +84,12 @@ class D2DExpertWeightLoader:
     def set_log2phy_map(self, log2phy_map):
         self.updated_log2phy_map = log2phy_map
 
+    def set_replica_phys(self, replica_phys):
+        self.updated_replica_phys = replica_phys
+
+    def set_dispatch_cycle(self, dispatch_cycle):
+        self.updated_dispatch_cycle = dispatch_cycle
+
     def asyn_expert_weight_transfer(self, reqs):
         # Only when send/recv tasks are parsed into self.comm_op_list, d2d send/recv tasks can be launched
         if self.state != ExpertWeightUpdateState.READY:
@@ -114,6 +122,14 @@ class D2DExpertWeightLoader:
         # update log2phy_map
         self.eplb_adaptor.do_update_log2phy_map(self.layer_id, self.updated_log2phy_map)
 
+        # update replica table (real-time dispatch ratio), if enabled
+        if self.updated_replica_phys is not None:
+            self.eplb_adaptor.do_update_replica_phys(self.layer_id, self.updated_replica_phys)
+
+        # update predictive dispatch cycle (Scheme B), if enabled
+        if self.updated_dispatch_cycle is not None:
+            self.eplb_adaptor.do_update_dispatch_cycle(self.layer_id, self.updated_dispatch_cycle)
+
         # update expert weight
         buffer_tensor_id = 0
         for recv_expert_info in self.recv_expert_list:
@@ -134,5 +150,8 @@ class D2DExpertWeightLoader:
 
         self.recv_expert_list = []
         self.updated_expert_map = None
+        self.updated_log2phy_map = None
+        self.updated_replica_phys = None
+        self.updated_dispatch_cycle = None
         self.layer_id = -1
         self.state = ExpertWeightUpdateState.WAITING

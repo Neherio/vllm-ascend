@@ -842,6 +842,8 @@ class EplbConfig:
         "num_redundant_experts": 0,
         "eplb_policy_type": 2,
         "eplb_heat_collection_stage": "all",
+        "realtime_dispatch": False,
+        "predictive_dispatch": False,
     }
 
     def __init__(self, user_config: dict | None = None):
@@ -882,6 +884,10 @@ class EplbConfig:
                 raise ValueError(f"{key} must greater than 0; got {self.config[key]} instead")
         if self.eplb_policy_type not in [0, 1, 2, 3]:
             raise ValueError("eplb_policy_type must in [0, 1, 2, 3]")
+        if not isinstance(self.config["realtime_dispatch"], bool):
+            raise TypeError("realtime_dispatch must be a boolean")
+        if not isinstance(self.config["predictive_dispatch"], bool):
+            raise TypeError("predictive_dispatch must be a boolean")
         if self.config["dynamic_eplb"]:
             assert (
                 os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1")

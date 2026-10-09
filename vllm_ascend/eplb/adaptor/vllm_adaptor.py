@@ -100,8 +100,14 @@ class VllmEplbAdaptor:
         self.init_buffer_tensor(num_buffer_tensor)
 
         self.log2phy_map_per_layer = dict()
+        self.replica_phys_per_layer = dict()
+        self.dispatch_cycle_per_layer = dict()
         for local_idx, layer in enumerate(self.moe_layers):
             self.log2phy_map_per_layer[local_idx] = layer.get_log2phy_map()
+            # Present only when the real-time (Scheme A) dispatch ratio is enabled.
+            self.replica_phys_per_layer[local_idx] = getattr(layer, "replica_phys", None)
+            # Present only when the predictive (Scheme B) dispatch cycle is enabled.
+            self.dispatch_cycle_per_layer[local_idx] = getattr(layer, "dispatch_cycle", None)
 
     def init_buffer_tensor(self, num_buffer_tensor):
         buffer_tensor_shapes: dict[Any, list[torch.Size]] = dict()
@@ -193,6 +199,14 @@ class VllmEplbAdaptor:
     def do_update_log2phy_map(self, layer_id, updated_log2phy_map):
         if self.log2phy_map_per_layer[layer_id] is not None:
             self.log2phy_map_per_layer[layer_id].copy_(updated_log2phy_map)
+
+    def do_update_replica_phys(self, layer_id, updated_replica_phys):
+        if self.replica_phys_per_layer[layer_id] is not None:
+            self.replica_phys_per_layer[layer_id].copy_(updated_replica_phys)
+
+    def do_update_dispatch_cycle(self, layer_id, updated_dispatch_cycle):
+        if self.dispatch_cycle_per_layer[layer_id] is not None:
+            self.dispatch_cycle_per_layer[layer_id].copy_(updated_dispatch_cycle)
 
     def get_global_expert_map(self):
         all_layer_global_expert_map = []

@@ -22,6 +22,7 @@ import torch
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
 
+from vllm_ascend.eplb.core.dispatch_ratio import build_dispatch_cycle, build_replica_table
 from vllm_ascend.eplb.core.eplb_utils import generate_log2phy_map
 from vllm_ascend.eplb.core.policy.policy_factory import PolicyFactory
 
@@ -70,11 +71,15 @@ class EplbWorker:
         old_placement = self.global2local(self.old_expert_maps, self.num_local_experts)
         _, _, new_placement = self.calculate_rebalance_experts(load_info, old_placement)
 
+        # Predicted per-logical-expert load (mu) from the heat-collection window.
+        # Computed on every rank so the predictive dispatch cycle (Scheme B) is
+        # rank-identical, matching how the replica table is rank-identical.
+        if self.multi_stage:
+            hotness = self._calculate_hotness(old_placement, load_info.sum(0))
+        else:
+            hotness = self._calculate_hotness(old_placement, load_info)
+
         if self.rank_id == 0:
-            if self.multi_stage:
-                hotness = self._calculate_hotness(old_placement, load_info.sum(0))
-            else:
-                hotness = self._calculate_hotness(old_placement, load_info)
             # ms-service-metric begin: expose EPLB hotness details for metrics collection.
             current_mean, current_max, current_imbalance_list = self._compute_imbalance(
                 old_placement, hotness, return_list=True
@@ -109,7 +114,7 @@ class EplbWorker:
         self.old_expert_maps = new_expert_maps
         logger.debug("[eplb/worker] EPLB Process compute complete")
 
-        packed_update_info = self.pack_update_info(update_info)
+        packed_update_info = self.pack_update_info(update_info, hotness)
 
         return packed_update_info
 
@@ -270,7 +275,7 @@ class EplbWorker:
 
         return placement_global
 
-    def pack_update_info(self, update_info_generator):
+    def pack_update_info(self, update_info_generator, hotness):
         """
         Pack a list of update info tuples for efficient IPC.
         """
@@ -278,6 +283,8 @@ class EplbWorker:
         recv_all = []
         maps = []
         log2phy_all = []
+        replica_phys_all = []
+        dispatch_cycle_all = []
         layer_ids = []
 
         for send_info, recv_info, new_expert_map, layer_id in update_info_generator:
@@ -295,9 +302,51 @@ class EplbWorker:
             )
             log2phy_all.append(log2phy_map.numpy().tolist())
 
+            replica_phys = build_replica_table(new_expert_map, self.num_local_experts)
+            replica_phys_all.append(replica_phys.numpy().tolist())
+
+            # Predictive dispatch cycle (Scheme B): bake the proportional split of
+            # each redundant expert's *predicted* load into a static table at
+            # algorithm time.  It is rank-identical and costs nothing on the
+            # per-step NPU hot path.
+            dispatch_cycle = self._build_predictive_cycle(new_expert_map, replica_phys, hotness[layer_id])
+            dispatch_cycle_all.append(dispatch_cycle.numpy().tolist())
+
             layer_ids.append(layer_id)
 
-        return list(zip(send_all, recv_all, maps, log2phy_all, layer_ids))
+        return list(zip(send_all, recv_all, maps, log2phy_all, replica_phys_all, dispatch_cycle_all, layer_ids))
+
+    def _build_predictive_cycle(self, new_expert_map, replica_phys, expert_hotness):
+        """Compute the predictive dispatch cycle for one layer.
+
+        ``expert_hotness`` is the predicted per-logical-expert token load (mu)
+        measured over the heat-collection window.  ``replica_phys`` is the
+        replica table of the *new* placement.  The returned cycle is the same
+        ``[num_experts, cycle_len]`` table that the real-time path rebuilds on
+        device every step, but here it is built once on CPU from the predicted
+        load and frozen for the whole EPLB cycle.
+        """
+        num_experts = replica_phys.shape[0]
+        ep_size = replica_phys.shape[1]
+
+        # Truncate to the number of logical experts: the hotness vector is sized
+        # to the total physical slots (ep_size * num_local_experts), which
+        # includes the redundant copies, but build_dispatch_cycle indexes rows by
+        # logical expert id.
+        expert_load = torch.from_numpy(np.asarray(expert_hotness, dtype=np.float32))[:num_experts].clone()
+
+        # Fixed load: predicted tokens bound to non-redundant (single-replica)
+        # experts, attributed to the rank holding that single replica.  This is
+        # the water-filling rank margin and is rank-identical because a
+        # non-redundant expert's replica is unambiguous.
+        replica_count = (replica_phys >= 0).sum(dim=1)  # [num_experts]
+        fixed_rank = replica_phys[:, 0].div(self.num_local_experts, rounding_mode="floor").clamp(min=0).to(torch.int64)
+        # Allocate on replica_phys's device (CPU) rather than torch.zeros, which
+        # may default to NPU in this process and mismatch the CPU replica table.
+        fixed_load = replica_phys.new_zeros(ep_size, dtype=torch.float32)
+        fixed_load.index_add_(0, fixed_rank, expert_load * (replica_count == 1).to(torch.float32))
+
+        return build_dispatch_cycle(replica_phys, fixed_load, self.num_local_experts, expert_load)
 
     @staticmethod
     def _compute_imbalance(deployment_all_layer, hotness_all_layer: np.ndarray, return_list: bool = False):

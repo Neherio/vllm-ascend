@@ -58,6 +58,7 @@ from vllm_ascend.ops.fused_moe.fused_moe import (
     torch_npu,
     wraps,
 )
+from vllm_ascend.eplb.core.dispatch_ratio import build_dispatch_cycle, build_replica_table
 from vllm_ascend.utils import enable_sp
 
 
@@ -167,6 +168,8 @@ class AscendFusedMoE(FusedMoE):
 
         self._expert_map = None
         self.log2phy = None
+        self.replica_phys = None
+        self.dispatch_cycle = None
 
         self.tid2eid = tid2eid
 
@@ -233,6 +236,26 @@ class AscendFusedMoE(FusedMoE):
         self.global_num_experts = num_experts + self.global_redundant_expert_num
         self.dynamic_eplb = eplb_config.dynamic_eplb and (self.log2phy is not None)
         self.local_num_experts = self.global_num_experts // self.ep_size
+        self.realtime_dispatch = self.dynamic_eplb and eplb_config.realtime_dispatch and (self.global_expert_map is not None)
+        if self.realtime_dispatch:
+            self.replica_phys = build_replica_table(self.global_expert_map, self.local_num_experts).npu()
+        self.predictive_dispatch = self.dynamic_eplb and eplb_config.predictive_dispatch and (self.global_expert_map is not None)
+        if self.predictive_dispatch:
+            # Allocate the predictive dispatch cycle with the neutral even split
+            # (no predicted load -> each redundant expert spread evenly across its
+            # replicas, matching the static round-robin).  It is overwritten in
+            # place on each EPLB cycle with the load-aware split from the worker.
+            replica_phys_cpu = build_replica_table(self.global_expert_map, self.local_num_experts)
+            # Keep the replica table on NPU as well, mirroring the realtime path,
+            # so the DEBUG_EPLB_PTAR diagnostic can report the fluid ratio.
+            self.replica_phys = replica_phys_cpu.npu()
+            # Build on the CPU device of replica_phys (torch.zeros may default to
+            # NPU here, which would mismatch the CPU replica table).
+            fixed_load = replica_phys_cpu.new_zeros(replica_phys_cpu.shape[1], dtype=torch.float32)
+            expert_load = replica_phys_cpu.new_zeros(replica_phys_cpu.shape[0], dtype=torch.float32)
+            self.dispatch_cycle = build_dispatch_cycle(
+                replica_phys_cpu, fixed_load, self.local_num_experts, expert_load
+            ).npu()
         self.expert_map_manager._local_num_experts = self.local_num_experts
         self.expert_map_manager._expert_map = self._expert_map
         if self._expert_map is not None:
@@ -514,6 +537,8 @@ class AscendFusedMoE(FusedMoE):
             apply_router_weight_on_input=self.apply_router_weight_on_input,
             enable_force_load_balance=enable_force_load_balance,
             log2phy=self.log2phy,
+            replica_phys=self.replica_phys,
+            dispatch_cycle=self.dispatch_cycle,
             global_redundant_expert_num=self.global_redundant_expert_num,
             mc2_mask=mc2_mask,
         )
