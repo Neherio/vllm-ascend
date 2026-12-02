@@ -116,13 +116,13 @@ from .engram import (
     engram_enabled,
 )
 from .engram.common import load_engram_rotation_block
+from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup
 from .engram.embedding import (
     AscendParallelEngramEmbedding,
     EngramSharedLoadError,
     engram_storage_dtype,
     preflight_engram_checkpoint,
 )
-from .engram.edp_buffer import EngramEpdBuffer
 from .engram.layer import AscendEngram
 from .engram.local_shared_vmm import (
     EngramSharedInitError,
@@ -1461,6 +1461,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             )
         self._engram_remote_reader = remote_reader
         self._engram_edp_buffer: EngramEpdBuffer | None = None
+        self._engram_use_packed_wkv = False
         shared_pool_endpoint = (
             shared_config.endpoint if shared_config is not None and shared_config.backend == "a3" else None
         )
@@ -1585,6 +1586,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             raise RuntimeError("all local Engram layers must use the same EDP row-sharding mode")
         try:
             self._engram_edp_buffer = EngramEpdBuffer(row_tables, self._engram_max_tokens)
+            self._engram_use_packed_wkv = (
+                self._engram_edp_buffer.dtype == torch.float8_e4m3fn
+                and not self.use_sequence_parallel
+                and not self.engram_rotated
+                and all(self.layers[i].engram.supports_packed_lookup() for i in self.local_engram_layer_ids)
+            )
         except BaseException:
             if self._engram_edp_buffer is not None:
                 self._engram_edp_buffer.close()
@@ -1772,7 +1779,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 slots = [config.engram_layer_ids.index(layer_id) for layer_id in layer_ids]
                 gathered = gathered[:, slots]
             if row_sharded:
-                fetched_layers = self._engram_edp_buffer.fetch(gathered.permute(1, 0, 2).contiguous())
+                indices = gathered.permute(1, 0, 2).contiguous()
+                if self._engram_use_packed_wkv:
+                    count = indices.shape[1] if output_tokens is None else output_tokens
+                    if output_buffers is None:
+                        output_buffers = {
+                            i: allocate_mxfp8_lookup(count, table.n_hash_cols, table.dim, device)
+                            for i, table in zip(layer_ids, tables, strict=True)
+                        }
+                    self._engram_edp_buffer.fetch(
+                        indices, packed_outputs=[output_buffers[i] for i in layer_ids], output_tokens=count
+                    )
+                    if ready_events is not None:
+                        for i in layer_ids:
+                            ready_events[i].record(torch.npu.current_stream())
+                    return output_buffers, mask if mask_output_buffer is None else mask_output_buffer
+                fetched_layers = self._engram_edp_buffer.fetch(indices)
                 for layer_id, values in zip(layer_ids, fetched_layers, strict=True):
                     values = values.flatten(1)
                     if output_buffers is None:
@@ -1827,7 +1849,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     ready_events[layer_id].record(torch.npu.current_stream())
         else:
             for layer_id, table in zip(layer_ids, tables):
-                if output_buffers is None:
+                if self._engram_use_packed_wkv:
+                    if output_buffers is None:
+                        lookups[layer_id] = allocate_mxfp8_lookup(0, table.n_hash_cols, table.dim, device)
+                    else:
+                        data, scales = output_buffers[layer_id]
+                        data[:output_tokens].view(torch.uint8).zero_()
+                        scales[:output_tokens].fill_(127)
+                        lookups[layer_id] = output_buffers[layer_id]
+                elif output_buffers is None:
                     lookups[layer_id] = torch.empty(
                         (0, table.n_hash_cols * table.dim),
                         dtype=torch.bfloat16,
@@ -1936,21 +1966,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if self._engram_input_buffers is None:
             capacity = self._engram_max_tokens
             device = self.engram_rotation.device
-            self._engram_input_buffers = (
-                {
-                    layer: torch.zeros(
-                        (
-                            capacity,
-                            self.layers[layer].engram.embed_tokens.n_hash_cols
-                            * self.layers[layer].engram.embed_tokens.dim,
-                        ),
-                        dtype=torch.bfloat16,
-                        device=device,
+            buffers = {}
+            for layer in self.local_engram_layer_ids:
+                table = self.layers[layer].engram.embed_tokens
+                if self._engram_use_packed_wkv:
+                    buffers[layer] = allocate_mxfp8_lookup(capacity, table.n_hash_cols, table.dim, device)
+                else:
+                    buffers[layer] = torch.zeros(
+                        (capacity, table.n_hash_cols * table.dim), dtype=torch.bfloat16, device=device
                     )
-                    for layer in self.local_engram_layer_ids
-                },
-                torch.zeros(capacity, dtype=torch.bool, device=device),
-            )
+            self._engram_input_buffers = buffers, torch.zeros(capacity, dtype=torch.bool, device=device)
         return self._engram_input_buffers
 
     def _get_engram_external_events(self, key, *, prime):
@@ -2080,8 +2105,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             ):
                 if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
                     tensor.record_stream(stream)
-            for tensor in (*graph_inputs["engram_lookups"].values(), graph_inputs["engram_mask"]):
-                tensor.record_stream(stream)
+            for lookup in graph_inputs["engram_lookups"].values():
+                for tensor in lookup if isinstance(lookup, tuple) else (lookup,):
+                    tensor.record_stream(stream)
+            graph_inputs["engram_mask"].record_stream(stream)
             with torch.npu.stream(stream):
                 prepare()
         except Exception:
@@ -2149,8 +2176,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             engram_mask_ready_event = None
         # Slice capacity-sized graph buffers before SP splits the token axis.
         token_mask = token_mask[:full_num_tokens]
-        lookups = {layer_idx: lookup[:full_num_tokens] for layer_idx, lookup in lookups.items()}
         if use_sequence_parallel:
+            lookups = {layer_idx: lookup[:full_num_tokens] for layer_idx, lookup in lookups.items()}
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
@@ -2217,14 +2244,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 lookup = lookups[layer.layer_idx]
                 if use_sequence_parallel:
                     lookup = sp_shard(lookup)
-                lookup = lookup[:n]
                 active_mask = token_mask[:n]
-                hidden_states[:n] = layer.engram(
-                    hidden_states[:n],
-                    lookup,
-                    active_mask,
-                    self.engram_rotation if self.engram_rotated else None,
-                )
+                if isinstance(lookup, tuple):
+                    hidden_states = layer.engram(hidden_states, (lookup[0][:n], lookup[1][:n]), active_mask, None)
+                else:
+                    rotation = self.engram_rotation if self.engram_rotated else None
+                    hidden_states[:n] = layer.engram(hidden_states[:n], lookup[:n], active_mask, rotation)
             next_idx = layer.layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < fusion_end else None
             hidden_states, pre_mix, attention_inputs = _forward_decoder_layer_with_mhc(

@@ -9,6 +9,38 @@ import torch.distributed as dist
 from vllm.logger import logger
 
 
+def allocate_mxfp8_lookup(tokens, heads, width, device):
+    k = heads * width
+    return (
+        torch.zeros((tokens, k), dtype=torch.float8_e4m3fn, device=device),
+        torch.full((tokens, k // 64, 2), 127, dtype=torch.uint8, device=device),
+    )
+
+
+def stage_mxfp8_lookup(values, scales, hashes, out, output_tokens):
+    """Publish both fetch outputs to graph-stable WKV inputs, zeroing invalid heads and padded tokens."""
+    from vllm.triton_utils import triton
+
+    from vllm_ascend.ops.triton.engram_lookup import _stage_engram_mxfp8_kernel
+    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+    if output_tokens:
+        init_device_properties_triton()
+        heads = hashes.shape[1]
+        width = values.shape[1] // heads
+        _stage_engram_mxfp8_kernel[(output_tokens, triton.cdiv(heads * width, 1024))](
+            values.view(torch.uint8),
+            scales,
+            hashes,
+            out[0].view(torch.uint8),
+            out[1].view(torch.int16),
+            hashes.shape[0],
+            HEADS=heads,
+            WIDTH=width,
+            BLOCK=1024,
+        )
+
+
 class EngramEpdBuffer:
     """Keep each EDP rank's Engram rows in HBM and fetch local token rows."""
 
@@ -36,9 +68,7 @@ class EngramEpdBuffer:
         try:
             from deep_ep import EngramBuffer
         except ImportError as exc:
-            raise RuntimeError(
-                "high-EDP Engram row sharding requires DeepEP-Ascend with EngramBuffer support"
-            ) from exc
+            raise RuntimeError("high-EDP Engram row sharding requires DeepEP-Ascend with EngramBuffer support") from exc
 
         self.runtime = None
         self._closed = False
@@ -114,8 +144,8 @@ class EngramEpdBuffer:
             packed_scales.append(all_scales.view(torch.int16).contiguous())
         return packed_scales
 
-    def fetch(self, indices: torch.Tensor) -> list[torch.Tensor]:
-        """Fetch this rank's hashes, returning one BF16 row tensor per table."""
+    def fetch(self, indices: torch.Tensor, *, packed_outputs=None, output_tokens=None):
+        """Fetch both tables, publishing native FP8 rows when their WKV accepts this format."""
         if self._closed or self.runtime is None:
             raise RuntimeError("EDP Engram buffer is closed")
         if indices.ndim != 3 or indices.shape[0] != len(self.tables) or indices.shape[2] != self.num_heads:
@@ -125,14 +155,17 @@ class EngramEpdBuffer:
         if indices.dtype != torch.int32 or indices.device.type != "npu":
             raise ValueError("EDP Engram hashes must be int32 NPU tensors")
 
-        # DEAD_ID is negative. EngramBuffer deliberately skips negative rows,
-        # so fetch a safe row and mask it after the transfer instead.
-        safe_indices = indices.clamp_min(0).contiguous()
+        # The packed writer masks skipped negative rows while publishing graph inputs.
+        # The BF16 reader uses a valid source row and masks the decoded result.
+        safe_indices = indices.contiguous() if packed_outputs is not None else indices.clamp_min(0).contiguous()
         hooks = self.runtime.fetch(safe_indices, use_tma_aligned_col_major_sf=False)
         outputs = []
-        for table, hook, layer_indices in zip(self.tables, hooks, indices.unbind(0), strict=True):
+        for slot, (table, hook, layer_indices) in enumerate(zip(self.tables, hooks, indices.unbind(0), strict=True)):
             fetched = hook()
-            if isinstance(fetched, tuple):
+            if packed_outputs is not None:
+                output = packed_outputs[slot]
+                stage_mxfp8_lookup(*fetched, layer_indices, output, output_tokens)
+            elif isinstance(fetched, tuple):
                 values, scales = fetched
                 from .npu import dequantize_fetched_engram_mxfp8
 

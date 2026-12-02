@@ -165,6 +165,36 @@ def _engram_host_uva_gather_dequant_kernel(
 
 
 @triton.jit
+def _stage_engram_mxfp8_kernel(
+    values,
+    scales,
+    hashes,
+    dst_values,
+    dst_scales,
+    live_tokens,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    base = tl.program_id(1) * BLOCK
+    k = base + tl.arange(0, BLOCK)
+    in_row = k < HEADS * WIDTH
+    active = tl.load(hashes + token * HEADS + k // WIDTH, (token < live_tokens) & in_row, other=-1) >= 0
+    addr = token * HEADS * WIDTH + k
+    x = tl.load(values + addr, active & in_row, other=0)
+    tl.store(dst_values + addr, x, in_row)
+
+    g = base // 64 + tl.arange(0, BLOCK // 64)
+    in_scale = g < HEADS * WIDTH // 64
+    valid_scale = tl.load(hashes + token * HEADS + g // (WIDTH // 64), (token < live_tokens) & in_scale, other=-1) >= 0
+    sf_addr = token * (HEADS * WIDTH // 64) + g
+    # Two packed E8M0 unit scales for a zero or padded head.
+    sf = tl.load(scales + sf_addr, valid_scale & in_scale, other=0x7F7F)
+    tl.store(dst_scales + sf_addr, sf, in_scale)
+
+
+@triton.jit
 def _engram_fetched_mxfp8_dequant_kernel(
     values_ptr,
     scales_ptr,
@@ -185,9 +215,9 @@ def _engram_fetched_mxfp8_dequant_kernel(
     head = row % HEADS
     columns = tl.arange(0, BLOCK_DIM)
     column_valid = columns < WIDTH
-    values = tl.load(
-        values_ptr + token * values_stride_t + head * WIDTH + columns, mask=column_valid, other=0.0
-    ).to(tl.float32)
+    values = tl.load(values_ptr + token * values_stride_t + head * WIDTH + columns, mask=column_valid, other=0.0).to(
+        tl.float32
+    )
 
     scale_group = columns // GROUP
     packed_scale = tl.load(

@@ -48,12 +48,15 @@ def _engram_gate_kernel(
     tl.store(output + (token * HC + branch) * DIM + col, h + gate * value, valid)
 
 
-def fused_engram_gate(hidden, kv, q_weight, k_weight, token_mask, eps):
+def fused_engram_gate(hidden, kv, q_weight, k_weight, token_mask, eps, *, inplace=False):
     """Fuse RMS/dot/gate/residual, keeping wkv projection outside this kernel."""
     tokens, branches, dim = hidden.shape
     if hidden.stride(-1) != 1 or kv.stride(-1) != 1:
         raise ValueError("fused Engram gate requires contiguous hidden/key channels")
-    output = torch.empty(hidden.shape, dtype=hidden.dtype, device=hidden.device)
+    if inplace and hidden.is_contiguous():
+        output = hidden
+    else:
+        output = torch.empty(hidden.shape, dtype=hidden.dtype, device=hidden.device)
     if tokens:
         _engram_gate_kernel[(tokens, branches)](
             hidden,
