@@ -28,10 +28,10 @@ WIDTH = HEADS * HEAD_DIM
 @kernel
 class InverseRopeMxQuant:
     def __init__(self):
-        self.input = RingBuffer(MemLoc.UB, dtypes.bfloat16, make_layout((TILE_ROWS, HEAD_DIM)), depth=1)
+        self.input = RingBuffer(MemLoc.UB, dtypes.bfloat16, make_layout((TILE_ROWS, HEAD_DIM)), depth=2)
         rope_layout = make_layout((TILE_ROWS, ROPE_DIM))
-        self.cos = RingBuffer(MemLoc.UB, dtypes.float32, rope_layout, depth=1)
-        self.sin = RingBuffer(MemLoc.UB, dtypes.float32, rope_layout, depth=1)
+        self.cos = RingBuffer(MemLoc.UB, dtypes.float32, rope_layout, depth=2)
+        self.sin = RingBuffer(MemLoc.UB, dtypes.float32, rope_layout, depth=2)
         self.rope = Buffer(MemLoc.UB, dtypes.float32, rope_layout)
         self.quantized = Buffer(MemLoc.UB, dtypes.uint16, make_layout((TILE_ROWS, HEAD_DIM // 2)))
         self.scales = RingBuffer(MemLoc.UB, dtypes.uint8, make_layout((TILE_ROWS, HEAD_DIM // 32)), depth=1)
