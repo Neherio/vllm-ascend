@@ -97,8 +97,35 @@ def pack_activation_scale(scale: torch.Tensor) -> torch.Tensor:
     return words.permute(1, 2, 0).contiguous().permute(2, 0, 1)
 
 
-def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor) -> bool:
-    """Consume BF16 after inverse RoPE and write BF16 into the caller's output."""
+def _quantize_with_inverse_rope(x, cos, sin):
+    rows = x.shape[0]
+    if any(
+        table.device != x.device
+        or table.dtype != torch.float32
+        or not table.is_contiguous()
+        or table.shape[0] != rows
+        or table.numel() != rows * 64
+        for table in (cos, sin)
+    ):
+        return None
+    try:
+        from dsv41_dsl_kernels import load
+    except ModuleNotFoundError as exc:
+        if exc.name == "dsv41_dsl_kernels":
+            return None
+        raise
+    provider = load("epilogue_rope_quant", rows)
+    if provider is None:
+        return None
+    # Physical [512, M] int16 gives the Wo consumer token stride one.
+    data = torch.empty((rows, 32768 // 2), dtype=torch.uint16, device=x.device)
+    scales = torch.empty((512, rows), dtype=torch.int16, device=x.device)
+    provider(x.view(rows, 32768), cos.view(rows, 64), sin.view(rows, 64), data, scales)
+    return data.view(torch.float8_e4m3fn).view(rows, 8, 4096), scales.t().view(rows, 8, 64)
+
+
+def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor, *, inverse_rope=None) -> bool:
+    """Project BF16 context into out, optionally applying inverse RoPE during MX quantization."""
     m = x.shape[0]
     if (
         not 0 < m <= _WO_MAX_ROWS
@@ -121,6 +148,12 @@ def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor) -> bool:
 
     from vllm_ascend.ops.deepgemm import load_deepgemm
 
-    fp8, scale = torch_npu.npu_dynamic_mx_quant(x.view(m, 8, 4096), dst_type=torch.float8_e4m3fn)
-    load_deepgemm().experimental.v41f_wv_o_proj((fp8, pack_activation_scale(scale)), wo_a, wo_b, out)
+    if inverse_rope is None:
+        fp8, scale = torch_npu.npu_dynamic_mx_quant(x.view(m, 8, 4096), dst_type=torch.float8_e4m3fn)
+        activation = fp8, pack_activation_scale(scale)
+    else:
+        activation = _quantize_with_inverse_rope(x, *inverse_rope)
+        if activation is None:
+            return False
+    load_deepgemm().experimental.v41f_wv_o_proj(activation, wo_a, wo_b, out)
     return True
