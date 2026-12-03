@@ -1,8 +1,7 @@
 """Physical page rows for the vLLM Ascend FlashMLA adapter."""
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_decode_metadata import _map_rows, _spec
 

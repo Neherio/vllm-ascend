@@ -103,9 +103,42 @@ def _fake(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps
     )
 
 
+def normalize_q_for_projection(q, norm, *, return_bf16):
+    from tile_kernels.quant import norm_forward_and_per_token_cast
+
+    (values, packed_scale), normalized, _, _ = norm_forward_and_per_token_cast(
+        q,
+        norm.weight,
+        norm.variance_epsilon,
+        fmt="e4m3",
+        num_per_channels=32,
+        round_sf=True,
+        use_packed_ue8m0=True,
+        with_out_bf16=return_bf16,
+    )
+    # TileKernels packs two UE8M0 scale bytes into int16. CANN Q-B and
+    # IndexerQW consume the same bytes as [tokens, K / 64, 2].
+    scale = packed_scale.view(torch.uint8).view(*packed_scale.shape, 2)
+    return values, scale, normalized
+
+
+@torch.library.custom_op("vllm_ascend::dsv41_strided_kv_norm", mutates_args=())
+def normalize_strided_kv(kv: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    from tile_kernels.quant import norm_forward
+
+    return norm_forward(kv, weight, eps)[0]
+
+
+@normalize_strided_kv.register_fake
+def _fake_strided_kv(kv, weight, eps):
+    return kv.new_empty(kv.shape)
+
+
 def prepare_layers(layers, kind="layers"):
     config = get_ascend_config()
     if not config.enable_deepgemm_qkv_projection:
+        if config.enable_tilekernels_qkv_norm:
+            raise ValueError("TileKernels Q/KV normalization requires enable_deepgemm_qkv_projection")
         return
     runtime = get_current_vllm_config()
     if not config.multistream_dsv4_dsa_overlap or runtime.parallel_config.tensor_parallel_size != 1:
@@ -123,3 +156,9 @@ def prepare_layers(layers, kind="layers"):
         if hasattr(layer, "self_attn"):
             idx = layer.layer_idx if kind == "layers" else ordinal
             prepare_qkv(layer.self_attn, f"{kind}.{idx}", weights_dir, weight_map)
+            if config.enable_tilekernels_qkv_norm:
+                projection = layer.self_attn.dsa_attn.dsa_attn.impl.cv_wq_b
+                scheme = projection._mxfp8_quant_method
+                if projection._has_communication or scheme is None or scheme.group_size != 32:
+                    raise ValueError("TileKernels Q normalization requires an unsharded K32 MXFP8 Q-B")
+                layer.self_attn.use_tilekernels_qkv_norm = True

@@ -338,7 +338,12 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         attn: type[nn.Module],
         rope=None,
     ) -> torch.Tensor:
-        kv = attn.kv_norm(kv)
+        if getattr(attn, "use_tilekernels_qkv_norm", False):
+            from .front_qkv_handoff import normalize_strided_kv
+
+            kv = normalize_strided_kv(kv, attn.kv_norm.weight, attn.kv_norm.variance_epsilon)
+        else:
+            kv = attn.kv_norm(kv)
         k_nope, k_pe = kv.split([attn.nope_head_dim, attn.rope_head_dim], dim=-1)
         k_pe = _apply_dsv4_rope(attn.rotary_emb, positions, k_pe.unsqueeze(1), rope=rope).squeeze(1)
         return torch.cat([k_nope, k_pe], dim=-1).view(-1, 1, attn.head_dim).contiguous()

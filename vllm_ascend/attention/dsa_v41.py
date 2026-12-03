@@ -654,8 +654,17 @@ class AscendDSAV41Impl:
                 aux_stream.wait_event(part2_start)
                 kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
                 kv_matmul_done = aux_stream.record_event()
-        qr = attn.q_norm(q_a)
-        q_b_quant, q_b_scale = wq_b.quantize(qr)
+        strided_norm = getattr(attn, "use_tilekernels_qkv_norm", False)
+        if strided_norm:
+            from vllm_ascend.models.deepseek_v41.front_qkv_handoff import normalize_q_for_projection
+
+            needs_qr = (
+                self.role.has_long_context and self.role.is_index_source and attn.indexer.fused_prologue_qw is None
+            )
+            q_b_quant, q_b_scale, qr = normalize_q_for_projection(q_a, attn.q_norm, return_bf16=needs_qr)
+        else:
+            qr = attn.q_norm(q_a)
+            q_b_quant, q_b_scale = wq_b.quantize(qr)
 
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
@@ -665,7 +674,13 @@ class AscendDSAV41Impl:
             main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+            if strided_norm:
+                from vllm_ascend.models.deepseek_v41.front_qkv_handoff import normalize_strided_kv
+
+                kv = normalize_strided_kv(kv, attn.kv_norm.weight, attn.kv_norm.variance_epsilon)
+            else:
+                kv = attn.kv_norm(kv)
+            kv = kv.view(-1, 1, attn.head_dim)
             self._apply_rotary(attn, kv, cos, sin)
             if not write_cache_on_main:
                 self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
