@@ -274,6 +274,40 @@ def test_greedy_bonus_handles_block_tail(vocab_size):
     assert num_sampled[0].item() == 1
 
 
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Ascend 950 resample scheduling")
+@torch.inference_mode()
+def test_large_vocab_mixed_greedy_rejections_and_bonus_rows():
+    # Interleave expensive bonus and random rows with already-verified greedy rows.
+    num_reqs, vocab = 16, 129280
+    cpu_ids = torch.arange(num_reqs)
+    offsets = (cpu_ids * 8191 + 17) % vocab
+    target = torch.full((num_reqs * 2, vocab), float("-inf"), device=DEVICE)
+    target[(2 * cpu_ids + 1).to(DEVICE), offsets.to(DEVICE)] = 0.0
+    sampled = torch.full((num_reqs, 2), 19, dtype=torch.long, device=DEVICE)
+    is_bonus = cpu_ids % 4 != 0
+    steps = is_bonus.to(device=DEVICE, dtype=torch.int32)
+    owners = cpu_ids.to(device=DEVICE, dtype=torch.int32).repeat_interleave(2)
+    lse = torch.zeros(num_reqs, device=DEVICE)
+    resample(
+        sampled,
+        steps,
+        target,
+        lse,
+        None,
+        lse,
+        _cu_num_logits([2] * num_reqs),
+        owners,
+        torch.zeros(num_reqs * 2, dtype=torch.long, device=DEVICE),
+        (cpu_ids % 4 == 3).to(device=DEVICE, dtype=torch.float32),
+        cpu_ids.to(device=DEVICE, dtype=torch.int64),
+        _position_tensor(2 * num_reqs),
+    )
+    expected = torch.full((num_reqs, 2), 19, dtype=torch.long)
+    expected[is_bonus, 1] = offsets[is_bonus]
+    torch.testing.assert_close(sampled.cpu(), expected)
+    torch.testing.assert_close(steps.cpu(), is_bonus.to(torch.int32) + 1)
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",

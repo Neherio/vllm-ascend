@@ -7,6 +7,8 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _RESAMPLE_BLOCK_SIZE = 1024
@@ -58,18 +60,27 @@ def _resample_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    INTERLEAVE_BLOCKS: tl.constexpr,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
     worker_id = tl.program_id(0)
     num_workers = tl.num_programs(0)
     total_tasks = num_reqs * num_blocks
-    tasks_per_worker = total_tasks // num_workers
-    extra_tasks = total_tasks % num_workers
-    task_start = worker_id * tasks_per_worker + tl.minimum(worker_id, extra_tasks)
-    task_count = tasks_per_worker + (worker_id < extra_tasks)
+    if INTERLEAVE_BLOCKS:
+        # Bonus rows scan the vocabulary; rejected greedy rows skip it.
+        # Spread blocks of each request across cores when few rows are active.
+        first = worker_id
+        stop = total_tasks
+        step = num_workers
+    else:
+        tasks_per_worker = total_tasks // num_workers
+        extra_tasks = total_tasks % num_workers
+        first = worker_id * tasks_per_worker + tl.minimum(worker_id, extra_tasks)
+        stop = first + tasks_per_worker + (worker_id < extra_tasks)
+        step = 1
     block_lanes = tl.arange(0, BLOCK_SIZE)
 
-    for task_idx in tl.range(task_start, task_start + task_count):
+    for task_idx in tl.range(first, stop, step):
         req_idx = task_idx // num_blocks
         block_idx = task_idx - req_idx * num_blocks
         resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -443,6 +454,11 @@ def resample(
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        INTERLEAVE_BLOCKS=(
+            num_blocks >= num_workers
+            and num_reqs <= 2 * num_workers
+            and get_ascend_device_type() == AscendDeviceType.A5
+        ),
         has_auto_blockify_blacklist_op=True,
     )
 

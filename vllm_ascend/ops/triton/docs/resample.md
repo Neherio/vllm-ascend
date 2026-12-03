@@ -63,7 +63,7 @@ total_tasks = num_reqs * num_blocks
 num_workers = min(vector_core_num, total_tasks)
 ```
 
-`_resample_kernel` flattens `(req_idx, block_idx)` into one task space. Tasks are split into contiguous ranges so workers differ by at most one task:
+`_resample_kernel` flattens `(req_idx, block_idx)` into one task space. On Ascend 950, batches of at most two requests per worker with at least one vocabulary block per worker use cyclic assignment. Worker `w` handles tasks `w, w + num_workers, ...`, spreading an expensive bonus row across workers even when neighboring greedy requests have rejected. Other shapes use contiguous ranges:
 
 ```text
 base  = total_tasks // num_workers
