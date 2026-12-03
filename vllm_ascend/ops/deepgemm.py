@@ -5,6 +5,7 @@
 import importlib
 import os
 import sys
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
@@ -39,3 +40,21 @@ def load_deepgemm():
         ) from exc
     logger.info("Loaded bundled NPU DeepGEMM %s from %s", module.__version__, module.__file__)
     return module
+
+
+@contextmanager
+def compile_deepgemm_kernels(device):
+    """Fill the cross-worker disk cache without real activations or NPU launches."""
+    import torch
+    from filelock import FileLock
+
+    dg = load_deepgemm()
+    cache_root = Path(os.environ.get("DG_JIT_CACHE_DIR") or os.environ["DJ_JIT_CACHE_DIR"])
+    with torch.npu.device(device), FileLock(cache_root / "v41-kernel-precompile.lock"):
+        previous = dg._C.get_dry_run()
+        try:
+            dg._C.set_dry_run(True)
+            with torch.device("meta"):
+                yield dg
+        finally:
+            dg._C.set_dry_run(previous)

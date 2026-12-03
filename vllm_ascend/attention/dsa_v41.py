@@ -650,11 +650,7 @@ class AscendDSAV41Impl:
             state_metadata = compressor_metadata.state
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
-            if (
-                compressor.decode_weight is not None
-                and hidden_states.shape[0] == 256
-                and hidden_states.dtype == torch.bfloat16
-            ):
+            if hidden_states.shape[0] in compressor.c2_projection_rows and hidden_states.dtype == torch.bfloat16:
                 self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
                 score, kv = c2_project(hidden_states, compressor.decode_weight).split(512, dim=-1)
             else:

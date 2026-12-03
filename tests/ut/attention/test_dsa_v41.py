@@ -290,6 +290,8 @@ def test_compressor_input_ready_before_query_quantization(monkeypatch, ratio, c2
     )
 
     class Compressor:
+        c2_projection_rows = ()
+
         def __call__(self, value):
             return project_kv(value)
 

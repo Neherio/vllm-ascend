@@ -2,13 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Optional DeepGEMM output projection for DeepSeek V4.1."""
 
-import os
 from functools import cache
-from pathlib import Path
 
 import torch
 import torch_npu
-from filelock import FileLock
 from vllm.config import get_current_vllm_config
 
 from vllm_ascend.device.device_config import is_950
@@ -22,33 +19,23 @@ _WO_MAX_ROWS = 256
 @cache
 def _warmup_wo_kernels(device: torch.device) -> None:
     """Populate the vendor disk cache before graph capture or eager traffic starts."""
-    from vllm_ascend.ops.deepgemm import load_deepgemm
+    from vllm_ascend.ops.deepgemm import compile_deepgemm_kernels
 
-    dg = load_deepgemm()
-    # The loader sets DG_JIT_CACHE_DIR when neither vendor override is present.
-    cache_root = Path(os.environ.get("DG_JIT_CACHE_DIR") or os.environ["DJ_JIT_CACHE_DIR"])
-    with torch.npu.device(device), FileLock(cache_root / "v41f_wv_o_proj.warmup.lock"):
-        dry_run = dg._C.get_dry_run()
-        try:
-            dg._C.set_dry_run(True)
-            # Upstream's compile-only API checks the usual shapes/strides on meta tensors.
-            with torch.device("meta"):
-                wa = (
-                    torch.empty((8, 1024, 4096), dtype=torch.float8_e4m3fn),
-                    torch.empty((8, 64, 1024), dtype=torch.int16).transpose(1, 2),
-                )
-                wb = (
-                    torch.empty((5120, 8192), dtype=torch.float8_e4m3fn),
-                    torch.empty((128, 5120), dtype=torch.int16).T,
-                )
-                for rows in range(_WO_TILE_ROWS, _WO_MAX_ROWS + 1, _WO_TILE_ROWS):
-                    x = (
-                        torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn),
-                        torch.empty((8, 64, rows), dtype=torch.int16).permute(2, 0, 1),
-                    )
-                    dg.experimental.v41f_wv_o_proj(x, wa, wb, torch.empty((rows, 5120), dtype=torch.bfloat16))
-        finally:
-            dg._C.set_dry_run(dry_run)
+    with compile_deepgemm_kernels(device) as dg:
+        wa = (
+            torch.empty((8, 1024, 4096), dtype=torch.float8_e4m3fn),
+            torch.empty((8, 64, 1024), dtype=torch.int16).transpose(1, 2),
+        )
+        wb = (
+            torch.empty((5120, 8192), dtype=torch.float8_e4m3fn),
+            torch.empty((128, 5120), dtype=torch.int16).T,
+        )
+        for rows in range(_WO_TILE_ROWS, _WO_MAX_ROWS + 1, _WO_TILE_ROWS):
+            x = (
+                torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn),
+                torch.empty((8, 64, rows), dtype=torch.int16).permute(2, 0, 1),
+            )
+            dg.experimental.v41f_wv_o_proj(x, wa, wb, torch.empty((rows, 5120), dtype=torch.bfloat16))
 
 
 def prepare_wo_weight(layer) -> None:

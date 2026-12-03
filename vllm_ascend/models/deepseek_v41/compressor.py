@@ -29,6 +29,7 @@ class DeepseekV41Compressor(nn.Module):
             and is_950()
         )
         self.register_buffer("decode_weight", None, persistent=False)
+        self.c2_projection_rows: tuple[int, ...] = ()
         self.ratio = ratio
         self.width = config.head_dim
         dim = config.hidden_size
@@ -66,7 +67,12 @@ class DeepseekV41Compressor(nn.Module):
 
         self._ring_num_cores = _cube_core_num()
         if self.use_packed_c2 and self._ring_num_cores == 32:
-            self.refresh_packed_c2()
+            from vllm_ascend.models.deepseek_v41.c2_projection import warmup_c2_projection
+
+            rows = warmup_c2_projection(device, max_tokens)
+            if rows:
+                self.refresh_packed_c2()
+            self.c2_projection_rows = rows
 
     def refresh_packed_c2(self):
         with torch.no_grad():
