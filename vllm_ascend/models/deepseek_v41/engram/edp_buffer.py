@@ -144,7 +144,7 @@ class EngramEpdBuffer:
             packed_scales.append(all_scales.view(torch.int16).contiguous())
         return packed_scales
 
-    def fetch(self, indices: torch.Tensor, *, packed_outputs=None, output_tokens=None):
+    def fetch(self, indices: torch.Tensor, *, packed_outputs=None, output_tokens=None, direct_packed: bool = False):
         """Fetch both tables, publishing native FP8 rows when their WKV accepts this format."""
         if self._closed or self.runtime is None:
             raise RuntimeError("EDP Engram buffer is closed")
@@ -154,6 +154,22 @@ class EngramEpdBuffer:
             raise ValueError("Engram token count exceeds the EDP receive-buffer capacity")
         if indices.dtype != torch.int32 or indices.device.type != "npu":
             raise ValueError("EDP Engram hashes must be int32 NPU tensors")
+
+        if direct_packed:
+            num_tokens = indices.shape[1]
+            if num_tokens == 0:
+                return [allocate_mxfp8_lookup(0, self.num_heads, self.hidden, indices.device) for _ in self.tables]
+            # Caller guarantees every index is a valid non-negative row (e.g.
+            # pad_id hash for dead/padded tokens, masked later by engram_gate)
+            # and consumes the DeepEP receive/SF views directly without copying.
+            safe_indices = indices if indices.is_contiguous() else indices.contiguous()
+            hooks = self.runtime.fetch(safe_indices, use_tma_aligned_col_major_sf=False)
+            scale_cols = (self.num_heads * self.hidden) // 64
+            outputs = []
+            for hook in hooks:
+                values, scales = hook()
+                outputs.append((values, scales.view(torch.uint8).view(num_tokens, scale_cols, 2)))
+            return outputs
 
         # The packed writer masks skipped negative rows while publishing graph inputs.
         # The BF16 reader uses a valid source row and masks the decoded result.
