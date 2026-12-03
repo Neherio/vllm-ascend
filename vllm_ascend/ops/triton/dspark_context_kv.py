@@ -167,3 +167,74 @@ def try_store_context_kv(projected, layers, rope, slots):
         caches.append(bank)
     store_context_kv(projected, gains, cosines, sines, slots, caches, eps)
     return True
+
+
+@triton.jit(do_not_specialize=["rows", "table_rows"])
+def _gather_context_rope_kernel(table, positions, coeffs, local_positions, rows, table_rows, TILE: tl.constexpr):
+    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    pos = tl.load(positions + row, row < rows, other=0)
+    pos = tl.where(pos < 0, pos + table_rows, pos)
+    col = tl.arange(0, 64)
+    valid = (row < rows) & (pos >= 0) & (pos < table_rows)
+    values = tl.load(table + pos[:, None].to(tl.int64) * 64 + col[None, :], valid[:, None], other=0)
+    # The original rotary_mul takes BF16 coefficients. The vendor writer takes FP32.
+    tl.store(coeffs + row[:, None] * 64 + col[None, :], values.to(tl.bfloat16).to(tl.float32), (row < rows)[:, None])
+    tl.store(local_positions + row, row, row < rows)
+
+
+def try_store_native_context_kv(projected, layers, positions, slots):
+    """Use the native norm/RoPE writer for draft layers sharing one rotary table."""
+    if (
+        projected.device.type != "npu"
+        or projected.dtype != torch.bfloat16
+        or projected.shape[-1] != 512
+        or positions.shape != (projected.shape[0],)
+        or positions.dtype not in (torch.int32, torch.int64)
+        or not positions.is_contiguous()
+        or len(slots) != projected.shape[1]
+    ):
+        return False
+    active = []
+    table = None
+    for idx, (layer, slot) in enumerate(zip(layers, slots, strict=True)):
+        if slot is None:
+            continue
+        attn = layer.self_attn
+        rope = getattr(attn.rotary_emb, "flashmla_fused_table", None)
+        if rope is None or not getattr(attn, "use_tilekernels_qkv_norm", False):
+            return False
+        bank = attn.dsa_attn.swa_cache_layer.kv_cache
+        norm = attn.kv_norm
+        if (
+            bank.dtype != torch.uint8
+            or bank.ndim != 4
+            or bank.shape[-2:] != (1, 528)
+            or slot.dtype != torch.int32
+            or slot.shape != positions.shape
+            or not slot.is_contiguous()
+            or getattr(norm, "bias_loaded", False)
+            or norm.weight.dtype != torch.bfloat16
+            or (table is not None and rope is not table)
+        ):
+            return False
+        table = rope
+        active.append((idx, bank, slot, norm))
+
+    if not active:
+        return True
+
+    from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import fused_norm_rope_write, idle_dp_step
+
+    if idle_dp_step():
+        return True
+    rows = positions.numel()
+    coeffs = table.new_empty((rows, 64))
+    local_positions = positions.new_empty(rows, dtype=torch.int32)
+    _gather_context_rope_kernel[(triton.cdiv(rows, 8),)](
+        table, positions, coeffs, local_positions, rows, table.size(0), 8
+    )
+    for idx, bank, slot, norm in active:
+        fused_norm_rope_write(
+            bank, slot, projected[:, idx], norm.weight, norm.variance_epsilon, local_positions, coeffs
+        )
+    return True

@@ -367,6 +367,12 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         if context_slot_mapping is None:
             return
 
+        if all_kv.device.type == "npu":
+            from vllm_ascend.ops.triton.dspark_context_kv import try_store_native_context_kv
+
+            if try_store_native_context_kv(all_kv, self.layers.values(), context_positions, context_slot_mapping):
+                return
+
         rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
         rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
         if all_kv.shape[0] in (128, 256) and all_kv.shape[1:] == (3, 512):
