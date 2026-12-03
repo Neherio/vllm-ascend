@@ -131,6 +131,61 @@ def _c2_mqa_rows(
             tl.store(lengths + row, tl.minimum(bound, TopK))
 
 
+@triton.jit
+def _mqa_rows_by_request(
+    ends,
+    positions,
+    slots,
+    used,
+    request_pages,
+    owners,
+    visible,
+    row_pages,
+    lengths,
+    Tokens: tl.constexpr,
+    Requests: tl.constexpr,
+    Pages: tl.constexpr,
+    PageBlock: tl.constexpr,
+    PageStride: tl.constexpr,
+    TopK: tl.constexpr,
+    HasLengths: tl.constexpr,
+    Ratio: tl.constexpr,
+    PageRows: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    workers = tl.num_programs(0)
+    qlane = tl.arange(0, 4)
+    columns = tl.arange(0, PageBlock)
+    last = tl.maximum(tl.minimum(tl.load(ends + Requests - 1).to(tl.int32), Tokens), 0)
+    for base in range(last + pid * 4, Tokens, workers * 4):
+        row = base + qlane
+        tl.store(owners + row, Requests + row, row < Tokens)
+        tl.store(visible + row, 0, row < Tokens)
+        if HasLengths:
+            tl.store(lengths + row, 0, row < Tokens)
+
+    for owner in range(pid, Requests, workers):
+        start = tl.maximum(tl.minimum(tl.load(ends + owner - 1, owner > 0, 0).to(tl.int32), last), 0)
+        stop = tl.minimum(tl.load(ends + owner).to(tl.int32), last)
+        end = tl.maximum(tl.load(used + owner).to(tl.int32), 0)
+        page_count = tl.minimum(Pages, (end + PageRows - 1) // PageRows)
+        for base in range(start, stop, 4):
+            row = base + qlane
+            active = row < stop
+            pos = tl.load(positions + row, active, 0).to(tl.int32)
+            slot = tl.load(slots + row, active, -1)
+            bound = tl.where(slot >= 0, tl.maximum(0, tl.minimum((pos + 1) // Ratio, end)), 0)
+            tl.store(owners + row, tl.where(bound > 0, owner, Requests + row), active)
+            tl.store(visible + row, bound, active)
+            if HasLengths:
+                tl.store(lengths + row, tl.minimum(bound, TopK), active)
+            for tile in range((page_count + PageBlock - 1) // PageBlock):
+                col = tile * PageBlock + columns
+                page = tl.load(request_pages + owner * PageStride + col, col < page_count, 0)
+                mask = (active & (bound > 0))[:, None] & (col < page_count)[None, :]
+                tl.store(row_pages + row[:, None] * Pages + col[None, :], page[None, :], mask)
+
+
 def supports_paged_inputs(query, scale, weights, positions, slots, metadata, *, dense=True):
     tokens, heads, width = query.shape
     return (
@@ -170,6 +225,29 @@ def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows):
     owners = ends.new_empty(tokens, dtype=torch.int32)
     visible = ends.new_empty(tokens, dtype=torch.int32)
     table = metadata.block_table.new_empty((tokens, pages))
+    # Keep token parallelism for smaller batches and single-query workloads.
+    if ends.numel() >= 32 and tokens >= 2 * ends.numel():
+        _mqa_rows_by_request[(min(64, ends.numel()),)](
+            ends,
+            positions,
+            slots,
+            metadata.cache_seq_lens,
+            metadata.block_table,
+            owners,
+            visible,
+            table,
+            visible if lengths is None else lengths,
+            tokens,
+            ends.numel(),
+            pages,
+            min(1024, triton.next_power_of_2(pages)),
+            metadata.block_table.stride(0),
+            topk,
+            lengths is not None,
+            ratio,
+            page_rows,
+        )
+        return visible, owners, table
     _c2_mqa_rows[(min(tokens, 32),)](
         ends,
         positions,
