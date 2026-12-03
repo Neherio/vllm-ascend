@@ -38,6 +38,7 @@ from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -156,6 +157,25 @@ class DeepseekV41DSparkDecoderLayer(DeepseekV41DecoderLayer):
     """V4.1 delayed-mHC block with a draft-only SWA attention backend."""
 
     attention_cls = DeepseekV41DSparkAttention
+
+    @staticmethod
+    def hc_collapse(x, pre_mix):
+        if (
+            x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            and pre_mix.dtype == torch.float32
+            and x.ndim == 3
+            and x.shape[0] > 0
+            and x.shape[1:] == (4, 5120)
+            and pre_mix.shape == x.shape[:2]
+            and x.is_contiguous()
+            and pre_mix.is_contiguous()
+            and is_950()
+        ):
+            from vllm_ascend.ops.triton.spec_decode.dspark_hc_collapse import collapse_four_hc
+
+            return collapse_four_hc(x, pre_mix)
+        return DeepseekV41DecoderLayer.hc_collapse(x, pre_mix)
 
 
 class DeepseekV41DSparkModel(torch.nn.Module):
