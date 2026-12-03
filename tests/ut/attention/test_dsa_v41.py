@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Regression tests for V4.1 index selection and compressor scheduling."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,6 +15,45 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, DeepseekV41PreparedI
 from vllm_ascend.models.deepseek_v41 import mixed_quant_attention as a5_indexer
 
 TOKENS, TOPK = 4, 512
+
+
+@pytest.mark.parametrize("mode", ["swa", "draft_swa", "long", "long_plan"])
+def test_native_flashmla_uses_lengths_only_for_long_layers(monkeypatch, mode):
+    long = mode in ("long", "long_plan")
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.role = SimpleNamespace(has_long_context=long, index_source_layer=2, is_kv_source=long)
+    impl.long_kv_source_prefix = "long"
+    layer = SimpleNamespace(
+        kv_cache=torch.empty(1, 528, dtype=torch.uint8), is_flashmla_native_draft=mode == "draft_swa"
+    )
+    shared = (
+        SimpleNamespace(flashmla_index_lengths=None, topk_lengths=object(), flashmla_long_indices={}) if long else None
+    )
+    if mode == "long_plan":
+        shared.flashmla_index_lengths = object()
+    attn = SimpleNamespace(
+        shared_state=shared,
+        dsa_attn=SimpleNamespace(swa_cache_layer=layer),
+        attn_sink=None,
+        softmax_scale=1,
+        window_size=128,
+    )
+    metadata = SimpleNamespace(swa=SimpleNamespace(causal=mode != "draft_swa"))
+    forward = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.deepseek_v41.flashmla_native.native_attention",
+        SimpleNamespace(forward=forward),
+    )
+    monkeypatch.setattr(
+        dsa_v41, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=dsa_v41.CUDAGraphMode.FULL)
+    )
+
+    impl._forward_attention(attn, object(), metadata, None, source_cache=object() if long else None)
+
+    expected = shared.flashmla_index_lengths if mode == "long_plan" else shared.topk_lengths if long else None
+    assert forward.call_args.args[5] is expected
+    assert forward.call_args.kwargs["force_sparse_decode"] == (mode == "draft_swa")
 
 
 @pytest.mark.parametrize("otp_enabled,pcp_sharding", [(False, None), (False, False), (True, False), (False, True)])

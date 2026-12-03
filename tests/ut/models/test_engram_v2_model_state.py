@@ -656,6 +656,7 @@ def test_single_stream_hbm_engram_direct_packed_and_fused_hash(runtime, monkeypa
         assert set(inputs) == {"engram_lookups", "engram_mask"}
     hkw = hash_launch.call_args.kwargs
     assert hkw["FUSED_DEAD_MASK"] and hkw["HAS_VALID_COUNT"] and hkw["WRITE_MASK"] and hkw["LAYER_FIRST"]
+    assert hkw["BLOCKED_MASK"]  # TileKernels consumes True for blocked tokens.
     assert tuple(model._engram_edp_buffer.fetch.call_args.args[0].shape) == (2, 4, 6)
     assert model._engram_edp_buffer.fetch.call_args.kwargs["direct_packed"] is True
     assert model._engram_capture_stream is None and model._engram_input_buffers is None and calls == []
