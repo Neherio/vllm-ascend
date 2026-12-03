@@ -634,13 +634,13 @@ class DeepseekV41SharedAttentionState:
     """Per-forward handoff between index sources and their consumer layers."""
 
     def __init__(self, topk_indices, candidates, candidate_lengths=None, topk_lengths=None):
-        self.flashmla_c1_plan = None
         self.topk_indices = topk_indices
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
         self.flashmla_long_indices = {}
         self.flashmla_c1_plan = None
+        self.flashmla_index_lengths = None
         self.flashmla_prefill_segments = {}
 
     def reset(self):
@@ -649,6 +649,7 @@ class DeepseekV41SharedAttentionState:
         # readers keep their tensor addresses across replay.
         self.flashmla_long_indices.clear()
         self.flashmla_c1_plan = None
+        self.flashmla_index_lengths = None
         self.flashmla_prefill_segments.clear()
 
 

@@ -96,6 +96,8 @@ def select_c1(
     metadata,
     max_context,
     shared,
+    *,
+    plan=None,
 ):
     import deep_select
 
@@ -136,17 +138,22 @@ def select_c1(
             lengths,
             ratio=1,
             return_rows=True,
+            plan=plan,
         )
         compact = _make_candidates(scores, visible, candidates, block_size)
         _topk(scores, visible, output)
         # Save the live table and the per-forward candidate order, then snapshot K on first use.
-        shared.flashmla_c1_plan = key, (visible, owners, pages, compact, None)
+        shared.flashmla_c1_plan = key, (visible, owners, pages, compact, None), plan is not None
     else:
         state = shared.flashmla_c1_plan
         if state is None:
             return None
         if state[0] != key:
             raise RuntimeError("C1 candidate producer and consumers must share the same index K and page table")
+        if state[2]:
+            # The native remapper already bounds the column by the TopK width.
+            # A compact length above that width therefore needs no clamp kernel.
+            shared.flashmla_index_lengths = state[1][3]
         shared.flashmla_c1_plan = (
             key,
             _sparse_select(
@@ -158,8 +165,9 @@ def select_c1(
                 state[1],
                 block_size,
                 output,
-                lengths,
+                None if state[2] else lengths,
             ),
+            state[2],
         )
     if layer not in _observed:
         _observed.add(layer)
