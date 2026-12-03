@@ -182,6 +182,10 @@ def test_cached_rope_selects_rows_in_place(monkeypatch, draft_index):
         if draft_index is not None:
             assert (buffer[(draft_index + 1) % 3] == -99).all()
 
+    # A multi-column position tensor must not resize or overwrite a captured buffer.
+    with pytest.raises(RuntimeError, match="shape"):
+        get_cos_and_sin_dsa(positions.repeat(2, 1), use_cache=True, draft_index=draft_index)
+
 
 def test_get_cos_and_sin_filters_configs_by_layer():
     old_state = (

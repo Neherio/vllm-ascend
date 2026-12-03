@@ -160,7 +160,7 @@ def get_cos_and_sin_dsa(
                     buf_sin = buf_sin[draft_index - 1]
                 cos_out, sin_out = buf_cos[:num_tokens], buf_sin[:num_tokens]
                 # Select whole rotary rows directly into the graph's fixed buffers.
-                row_ids = pos_tensor.to(torch.long).reshape(-1)
+                row_ids = pos_tensor.to(torch.long).reshape(num_tokens)
                 torch.index_select(full_rope_cos, 0, row_ids, out=cos_out)
                 torch.index_select(full_rope_sin, 0, row_ids, out=sin_out)
                 batch_result[config_key][group_name] = (cos_out, sin_out)
