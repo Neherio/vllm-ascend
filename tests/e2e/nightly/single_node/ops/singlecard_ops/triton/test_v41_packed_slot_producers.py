@@ -265,3 +265,33 @@ def test_unbound_native_long_slots_after_index_metadata(device, ratio):
         expected = slots.cpu() if ratio == 1 else torch.tensor([-1, 63, -1, 64, -1, -1, -1, -1])
         torch.testing.assert_close(req.flat_slot_mapping.cpu(), expected.to(dtype))
         torch.testing.assert_close(req.slot_mapping.cpu(), addresses(expected, page))
+
+
+@pytest.mark.parametrize("packed_rows", [63, 199])
+def test_packed_decode_slots_with_ragged_prefix_and_raw_tail(packed_rows):
+    case = target_case(req_count=37, rows_per_req=4, capacity=512, groups=3)
+    counts = torch.tensor(([0, 1, 3, 4, 2] * 8)[:37], dtype=torch.int32)
+    counts[3] = 71
+    ends = torch.cat((torch.zeros(1, dtype=torch.int32), counts.cumsum(0, dtype=torch.int32)))
+    positions = torch.cat([torch.arange(int(n)) + 126 for n in counts]).long()
+    mapping = torch.arange(37, dtype=torch.int32).flip(0)
+    mapping[1] = -1
+    case.blocks.slot_mapping_enabled[1] = False
+    expected = torch.full_like(case.raw, -1, device="cpu")
+    owners = mapping.repeat_interleave(counts).long()
+    for group in (0, 2):
+        blocks = case.host_tables[group][owners.clamp_min(0), positions // 128]
+        expected[group, : positions.numel()] = torch.where(owners >= 0, blocks * 128 + positions % 128, -1).int()
+    for builder in case.builders:
+        builder._flat_slot_mapping.fill_(-7)
+        builder._slot_mapping_2d.fill_(-7)
+    case.blocks.compute_slot_mappings(mapping.npu(), ends.npu(), positions.npu(), packed_rows)
+    torch.testing.assert_close(case.raw.cpu(), expected)
+    for gid, (builder, (page, ratio)) in enumerate(zip(case.builders, case.layouts)):
+        raw = expected[gid, :packed_rows].long()
+        if ratio == 2:
+            raw = torch.where((raw >= 0) & (raw % 2 == 1), raw // 2, -1)
+        torch.testing.assert_close(builder._flat_slot_mapping[:packed_rows].cpu(), raw)
+        torch.testing.assert_close(builder._slot_mapping_2d[:packed_rows].cpu(), addresses(raw, page))
+        assert torch.all(builder._flat_slot_mapping[packed_rows:] == -7)
+        assert torch.all(builder._slot_mapping_2d[packed_rows:] == -7)

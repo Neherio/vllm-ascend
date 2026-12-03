@@ -152,3 +152,61 @@ def _compute_slot_mappings_kernel(
             _store_group_layouts(
                 layouts, offset, slot_ids, positions, valid & (offset < packed_rows), LAYOUTS_PER_GROUP
             )
+
+
+@triton.jit(do_not_specialize=["num_reqs", "work_rows", "packed_rows"])
+def _compute_packed_decode_slots_kernel(
+    idx_mapping,
+    query_start_loc,
+    positions,
+    table_ptrs,
+    table_strides,
+    block_sizes,
+    group_enabled,
+    raw_slots,
+    raw_stride,
+    capacity,
+    layouts,
+    num_reqs,
+    work_rows,
+    packed_rows,
+    SEARCH_BITS: tl.constexpr,
+    LAYOUTS_PER_GROUP: tl.constexpr,
+    PAD_ID: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    """Compute raw and packed slots for one contiguous decode token tile (CP=1)."""
+    group = tl.program_id(0)
+    tile = tl.program_id(1)
+    raw = raw_slots + group * raw_stride
+    if tile == tl.num_programs(1) - 1:
+        # Other graph replays may consume the tail of the full raw buffer.
+        for i in range(work_rows, capacity, 1024):
+            offset = i + tl.arange(0, 1024)
+            tl.store(raw + offset, PAD_ID, mask=offset < capacity)
+        return
+
+    offset = tile * TILE + tl.arange(0, TILE)
+    live = offset < tl.load(query_start_loc + num_reqs)
+    # Find the rightmost request start <= the token offset. Empty requests
+    # may have identical starts and must be skipped.
+    request = tl.full((TILE,), 0, tl.int32)
+    for i in tl.static_range(SEARCH_BITS):
+        candidate = request + (1 << (SEARCH_BITS - i - 1))
+        start = tl.load(query_start_loc + candidate, mask=candidate < num_reqs, other=2147483647)
+        request = tl.where(start <= offset, candidate, request)
+    owner = tl.load(idx_mapping + request, mask=live, other=-1)
+    position = tl.load(positions + offset, mask=live, other=0).to(tl.int32)
+    size = tl.load(block_sizes + group)
+    block = position // size
+    table = _load_ptr(table_ptrs + group, tl.int32)
+    stride = tl.load(table_strides + group)
+    enabled = tl.load(group_enabled + group).to(tl.int1)
+    real = live & (owner >= 0) & enabled
+    block_id = tl.load(
+        table + tl.maximum(owner, 0) * stride + block, mask=real & (block >= 0) & (block < stride), other=0
+    )
+    slot = tl.where(real, block_id * size + (position - block * size), PAD_ID)
+    tl.store(raw + offset, slot, mask=offset < work_rows)
+    group_layouts = layouts + group * (3 * LAYOUTS_PER_GROUP)
+    _store_group_layouts(group_layouts, offset, slot, position, offset < packed_rows, LAYOUTS_PER_GROUP)

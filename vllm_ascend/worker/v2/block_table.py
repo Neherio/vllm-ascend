@@ -22,6 +22,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import BlockTables
 
 from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
+    _compute_packed_decode_slots_kernel,
     _compute_slot_mappings_kernel,
 )
 
@@ -120,30 +121,56 @@ class AscendBlockTables(BlockTables):
             self.packed_slots.invalidate()
         if self.draft_packed_slots is not None:
             self.draft_packed_slots.invalidate()
-        _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
-            slot_mappings.shape[1],
-            idx_mapping,
-            query_start_loc,
-            positions,
-            self.block_table_ptrs,
-            self.block_table_strides,
-            self.block_sizes_tensor,
-            slot_mappings,
-            slot_mappings.stride(0),
-            self.cp_rank,
-            CP_SIZE=self.cp_size,
-            CP_INTERLEAVE=self.cp_interleave,
-            PAD_ID=PAD_SLOT_ID,
-            TRITON_BLOCK_SIZE=self._triton_block_size,
-            BLOCK_TABLE_WINDOW_SIZE=self._block_table_window_size,
-            slot_mapping_enabled=slot_mapping_enabled,
-            HAS_SLOT_MAPPING_ENABLED=True,
-            dcp_sharded=self.dcp_sharded,
-            PACKED_LAYOUTS=packed.descriptors if packed is not None else None,
-            packed_rows=num_tokens_padded if packed is not None else 0,
-            WRITE_PACKED=packed is not None,
-            LAYOUTS_PER_GROUP=packed.descriptors.shape[1] if packed is not None else 1,
-        )
+        if packed is not None and self.cp_size == 1 and num_reqs >= 32 and 0 < num_tokens_padded <= 8 * num_reqs:
+            # positions bounds the live tokens even for callers publishing a shorter packed prefix.
+            capacity = slot_mappings.shape[1]
+            work_rows = min(capacity, max(positions.numel(), num_tokens_padded))
+            tile = 64
+            _compute_packed_decode_slots_kernel[(num_groups, triton.cdiv(work_rows, tile) + 1)](
+                idx_mapping,
+                query_start_loc,
+                positions,
+                self.block_table_ptrs,
+                self.block_table_strides,
+                self.block_sizes_tensor,
+                slot_mapping_enabled,
+                slot_mappings,
+                slot_mappings.stride(0),
+                capacity,
+                packed.descriptors,
+                num_reqs,
+                work_rows,
+                num_tokens_padded,
+                SEARCH_BITS=(num_reqs - 1).bit_length(),
+                LAYOUTS_PER_GROUP=packed.descriptors.shape[1],
+                PAD_ID=PAD_SLOT_ID,
+                TILE=tile,
+            )
+        else:
+            _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
+                slot_mappings.shape[1],
+                idx_mapping,
+                query_start_loc,
+                positions,
+                self.block_table_ptrs,
+                self.block_table_strides,
+                self.block_sizes_tensor,
+                slot_mappings,
+                slot_mappings.stride(0),
+                self.cp_rank,
+                CP_SIZE=self.cp_size,
+                CP_INTERLEAVE=self.cp_interleave,
+                PAD_ID=PAD_SLOT_ID,
+                TRITON_BLOCK_SIZE=self._triton_block_size,
+                BLOCK_TABLE_WINDOW_SIZE=self._block_table_window_size,
+                slot_mapping_enabled=slot_mapping_enabled,
+                HAS_SLOT_MAPPING_ENABLED=True,
+                dcp_sharded=self.dcp_sharded,
+                PACKED_LAYOUTS=packed.descriptors if packed is not None else None,
+                packed_rows=num_tokens_padded if packed is not None else 0,
+                WRITE_PACKED=packed is not None,
+                LAYOUTS_PER_GROUP=packed.descriptors.shape[1] if packed is not None else 1,
+            )
         if packed is not None:
             packed.batch.publish(query_start_loc, positions, num_reqs, num_tokens_padded)
         return slot_mappings[:, :num_tokens_padded]
