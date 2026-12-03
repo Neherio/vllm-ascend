@@ -640,6 +640,7 @@ class DeepseekV41SharedAttentionState:
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
         self.flashmla_long_indices = {}
+        self.folded_c1_ready = False
         self.flashmla_c1_plan = None
         self.flashmla_index_lengths = None
         self.flashmla_prefill_segments = {}
@@ -649,6 +650,7 @@ class DeepseekV41SharedAttentionState:
         # them. The map is local to a forward or graph capture. Captured
         # readers keep their tensor addresses across replay.
         self.flashmla_long_indices.clear()
+        self.folded_c1_ready = False
         self.flashmla_c1_plan = None
         self.flashmla_index_lengths = None
         self.flashmla_prefill_segments.clear()
@@ -877,6 +879,9 @@ class DeepseekV41SWAAttention(nn.Module):
         self.compress_ratio = 0
         self.compressor = None
         self.indexer = None
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        native_cache = self.swa_cache_cls.supports_flashmla_native and use_flashmla_native_cache(vllm_config)
+        self.native_swa_decode_writer = native_cache and (transfer is None or transfer.kv_role != "kv_producer")
         self.rotary_emb = ComplexExpRotaryEmbedding(
             vllm_config=vllm_config,
             layername=f"{prefix}.attn",
@@ -891,7 +896,7 @@ class DeepseekV41SWAAttention(nn.Module):
             original_max_position_embeddings=max_position_embeddings,
             apply_yarn_scaling=use_yarn,
             rope_groups=["default"],
-            flashmla_native=use_flashmla_native_cache(vllm_config) and self.swa_cache_cls.supports_flashmla_native,
+            flashmla_native=native_cache,
         )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
         swa_cache_layer = self.swa_cache_cls(

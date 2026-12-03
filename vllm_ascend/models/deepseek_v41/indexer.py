@@ -11,6 +11,7 @@ from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
     scatter_cache_sk,
@@ -21,7 +22,6 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
-from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
     register_indexer_warmup,
@@ -62,6 +62,15 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        # A dedicated D worker normally reads the split planes through paged MQA.
+        # Producers, mixed workers and PP senders must keep the folded wire format current.
+        self.defer_folded_index_cache = (
+            transfer is not None
+            and transfer.kv_role == "kv_consumer"
+            and vllm_config.parallel_config.pipeline_parallel_size == 1
+            and get_ascend_config().enable_deepgemm_mqa_indexer
+        )
         self.compress_ratio = compress_ratio
         self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
@@ -156,16 +165,18 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.packed_cache_ops is not None:
-            if dense_query is None:
-                self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
-                dense_inputs = None
-            else:
-                dense_inputs = self.packed_cache_ops.write_index_cache(
-                    (k_cache, scale_cache), slots, key, dense_query=dense_query
-                )
-            if self.k_cache_folded is not None:
-                fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache, slots)
-            return dense_inputs
+            folded = None
+            if self.k_cache_folded is not None and not self.defer_folded_index_cache:
+                folded = self.k_cache_folded.kv_cache
+            if folded is None and dense_query is None:
+                return self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            return self.packed_cache_ops.write_index_cache(
+                (k_cache, scale_cache),
+                slots,
+                key,
+                dense_query=dense_query,
+                folded=folded,
+            )
         quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         scatter_cache_sk(k_cache, slots, quantized)
         scatter_cache_sk(

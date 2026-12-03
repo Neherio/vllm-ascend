@@ -80,6 +80,8 @@ def _flashmla_build_swa_rows(
 def _flashmla_map_shared_long_rows(
     ends,
     seq_lens,
+    owners,
+    candidates,
     indices,
     lengths,
     pages,
@@ -100,13 +102,27 @@ def _flashmla_map_shared_long_rows(
     PageRow: tl.constexpr,
     PageCol: tl.constexpr,
     HasLengths: tl.constexpr,
+    HasOwners: tl.constexpr,
+    CandidateWidth: tl.constexpr,
+    CandidateRow: tl.constexpr,
+    CandidateBlock: tl.constexpr,
+    CandidateTile: tl.constexpr,
+    PageTile: tl.constexpr,
 ):
-    req = tl.arange(0, ReqBlock)
-    limits = tl.load(ends + req * EndStride, req < requests, 0).to(tl.int32)
+    if not HasOwners:
+        req = tl.arange(0, ReqBlock)
+        limits = tl.load(ends + req * EndStride, req < requests, 0).to(tl.int32)
     last = tl.load(ends + (requests - 1) * EndStride).to(tl.int32)
     for row in range(tl.program_id(0), tokens, tl.num_programs(0)):
-        owner = tl.minimum(tl.sum(((req < requests) & (row >= limits)).to(tl.int32), 0), requests - 1)
-        live = (row < last) & (tl.load(seq_lens + owner * SeqStride) > 0)
+        if HasOwners:
+            row_owner = tl.load(owners + row).to(tl.int32)
+            # MQA assigns padding a distinct owner >= requests.
+            live = (row < last) & (row_owner >= 0) & (row_owner < requests)
+            owner = tl.where(live, row_owner, 0)
+        else:
+            owner = tl.minimum(tl.sum(((req < requests) & (row >= limits)).to(tl.int32), 0), requests - 1)
+            live = row < last
+        live = live & (tl.load(seq_lens + owner * SeqStride) > 0)
         _map_rows(
             indices,
             lengths,
@@ -126,6 +142,12 @@ def _flashmla_map_shared_long_rows(
             PageRow,
             PageCol,
             HasLengths,
+            candidates,
+            CandidateWidth,
+            CandidateRow,
+            CandidateBlock,
+            CandidateTile,
+            PageTile,
         )
 
 
@@ -198,15 +220,27 @@ def build_swa_rows(req, buffers, max_tokens, long_topk, *, write_slots=None):
     return physical, safe_positions, invalid, long_lengths
 
 
-def map_long_rows(indices, lengths, metadata, page_size, tokens):
+def map_long_rows(indices, lengths, metadata, page_size, tokens, *, candidates=None, block_size=0, owners=None):
     """Map the indexer's TopK using the long KV group's batch coordinates."""
     pages = metadata.block_table
     ends = metadata.query_start_loc[1 : pages.shape[0] + 1]
     seq_lens = metadata.seq_lens
     indices, lengths, pages, physical, spec = _spec(indices, lengths, pages, page_size, tokens)
-    _flashmla_map_shared_long_rows[(min(tokens, 32),)](
+    programs, candidate_tile, page_tile = min(tokens, 32), 0, 0
+    if candidates is not None:
+        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+        init_device_properties_triton()
+        programs = min(tokens, get_vectorcore_num())
+        candidate_tile = triton.next_power_of_2(candidates.shape[1])
+        # Long-context backends may provision much wider tables than a decode row actually reads.
+        if pages.shape[1] <= 4 * indices.shape[1]:
+            page_tile = triton.next_power_of_2(pages.shape[1])
+    _flashmla_map_shared_long_rows[(programs,)](
         ends,
         seq_lens,
+        owners,
+        candidates,
         indices,
         lengths,
         pages,
@@ -217,5 +251,36 @@ def map_long_rows(indices, lengths, metadata, page_size, tokens):
         ends.stride(0),
         seq_lens.stride(0),
         *spec,
+        owners is not None,
+        candidates.shape[1] if candidates is not None else 0,
+        candidates.stride(0) if candidates is not None else 0,
+        block_size,
+        candidate_tile,
+        page_tile,
     )
     return physical
+
+
+def shared_long_rows(
+    indices, lengths, metadata, page_size, tokens, scope, *, candidates=None, block_size=0, owners=None
+):
+    if scope is None:
+        return map_long_rows(
+            indices, lengths, metadata, page_size, tokens, candidates=candidates, block_size=block_size, owners=owners
+        )
+
+    cache, index_source, kv_source = scope
+    # Each index source rewrites the logical TopK. Its readers may have different SWA groups.
+    inputs = (indices, lengths, metadata.block_table, metadata.query_start_loc, metadata.seq_lens)
+    key = (
+        index_source,
+        kv_source,
+        page_size,
+        tokens,
+        tuple(None if t is None else (t.data_ptr(), t.shape, t.stride()) for t in inputs),
+    )
+    if candidates is not None or key not in cache:
+        cache[key] = map_long_rows(
+            indices, lengths, metadata, page_size, tokens, candidates=candidates, block_size=block_size, owners=owners
+        )
+    return cache[key]

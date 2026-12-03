@@ -24,15 +24,40 @@ def _map_rows(
     PageRowStride: tl.constexpr,
     PageColStride: tl.constexpr,
     HasLengths: tl.constexpr,
+    candidates=None,
+    CandidateWidth: tl.constexpr = 0,
+    CandidateRow: tl.constexpr = 0,
+    CandidateBlock: tl.constexpr = 0,
+    CandidateTile: tl.constexpr = 0,
+    PageTile: tl.constexpr = 0,
 ):
     col = tl.arange(0, Block)
     valid = (col < Width) & live
     if HasLengths:
         valid = valid & (col < tl.load(lengths + row * LenStride, live, 0))
-    logical = tl.load(indices + row * IdxRowStride + col * IdxColStride, valid, -1).to(tl.int32)
+    index_ptr = indices + row * IdxRowStride + col * IdxColStride
+    if CandidateBlock:
+        # Preserve the logical TopK for reuse/PP even for slots masked by this long KV plane.
+        compact = tl.load(index_ptr, col < Width, -1).to(tl.int32)
+        in_range = (compact >= 0) & (compact < CandidateWidth * CandidateBlock)
+        slot = tl.where(in_range, compact // CandidateBlock, 0)
+        slots = tl.arange(0, CandidateTile)
+        candidate_row = tl.load(candidates + row * CandidateRow + slots, slots < CandidateWidth, -1)
+        # Keep integer IDs bit-exact through Ascend's FP32 vector gather.
+        candidate = tl.gather(candidate_row.to(tl.float32, bitcast=True), slot, 0).to(tl.int32, bitcast=True)
+        logical = tl.where(in_range & (candidate >= 0), candidate * CandidateBlock + compact % CandidateBlock, -1)
+        tl.store(index_ptr, logical, col < Width)
+    else:
+        logical = tl.load(index_ptr, valid, -1).to(tl.int32)
     block_id = tl.maximum(logical, 0) // PageSize
     valid = valid & (logical >= 0) & (block_id < PageCount)
-    page = tl.load(pages + owner * PageRowStride + block_id * PageColStride, valid, 0).to(tl.int32)
+    if PageTile:
+        cols = tl.arange(0, PageTile)
+        table = tl.load(pages + owner * PageRowStride + cols * PageColStride, cols < PageCount, 0).to(tl.int32)
+        safe_block = tl.where(valid, block_id, 0)
+        page = tl.gather(table.to(tl.float32, bitcast=True), safe_block, 0).to(tl.int32, bitcast=True)
+    else:
+        page = tl.load(pages + owner * PageRowStride + block_id * PageColStride, valid, 0).to(tl.int32)
     physical = tl.where(valid & (page > 0), page * PageSize + logical % PageSize, -1)
     tl.store(out + row * Padded + col, physical, col < Padded)
 

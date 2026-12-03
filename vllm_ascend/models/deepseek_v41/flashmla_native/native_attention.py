@@ -161,30 +161,6 @@ def _fused_output(kernel, q, rope, sink, scale, ratio, mode, **cache):
     return values, act_scale
 
 
-def _decode_long_rows(indices, lengths, metadata, page_size, tokens, scope):
-    from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_builder_indices import map_long_rows
-
-    if scope is None:
-        return map_long_rows(indices, lengths, metadata, page_size, tokens)
-
-    cache, index_source, kv_source = scope
-    # A source rewrites the shared logical TopK buffer upon entry. Its readers
-    # share the result even when their sliding windows use different cache groups.
-    inputs = (indices, lengths, metadata.block_table, metadata.query_start_loc, metadata.seq_lens)
-    key = (
-        index_source,
-        kv_source,
-        page_size,
-        tokens,
-        tuple(None if t is None else (t.data_ptr(), t.shape, t.stride()) for t in inputs),
-    )
-    physical = cache.get(key)
-    if physical is None:
-        physical = map_long_rows(indices, lengths, metadata, page_size, tokens)
-        cache[key] = physical
-    return physical
-
-
 def forward(
     q,
     swa_cache,
@@ -240,11 +216,13 @@ def forward(
                 (swa.ori_sparse_indices, swa.ori_topk_length, swa.block_table, swa_cache.shape[1]),
                 long_topk,
             )
-        long_physical = (
-            _decode_long_rows(long_idx, long_length, long_meta, long_cache.shape[1], tokens, long_index_scope)
-            if has_long
-            else None
-        )
+        long_physical = None
+        if has_long:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_builder_indices import shared_long_rows
+
+            long_physical = shared_long_rows(
+                long_idx, long_length, long_meta, long_cache.shape[1], tokens, long_index_scope
+            )
         _validate_first_launch(q.device)
         if fusion_rope is not None:
             _, rope_table, groups, direct_woa = fusion_rope

@@ -699,6 +699,9 @@ class AscendConfig:
     enable_deepgemm_mqa_indexer: bool = False
     enable_deepgemm_qkv_projection: bool = False
     enable_tilekernels_qkv_norm: bool = False
+    # Complete deepinfer/model_executor/layers/tilelang_ops directory from
+    # DeepInfer-Ascend a679bb86ce36e883a98a97733492b686e5b9a08e. Keep its asc/
+    # subdirectory, including fused_transform.py and rstd_1ulp.py, on every worker.
     flashmla_native_kernel_path: str | None = None
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False

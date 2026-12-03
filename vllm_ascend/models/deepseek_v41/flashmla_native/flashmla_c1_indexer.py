@@ -45,12 +45,10 @@ def _make_candidates(scores, visible, candidates, block_size):
     return compact
 
 
-def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
+def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths, native_long_target):
     from vllm_ascend.ops.deepgemm import load_deepgemm
 
     deep_gemm = load_deepgemm()
-    import candidate_blocks
-
     visible, owners, pages, compact, schedule = plan
     packed_scale = scale.view(torch.int16).view(-1, 2)
     if schedule is None:
@@ -72,11 +70,27 @@ def _sparse_select(view, query, scale, weights, candidates, plan, block_size, ou
         block_size,
     )
     _topk(logits, compact, output)
-    candidate_blocks.restore_candidate_indices_inplace_tl(output.shape[1], candidates.shape[1], block_size, False)(
-        output,
-        candidates,
-        compact,
-    )
+    if native_long_target is None:
+        import candidate_blocks
+
+        candidate_blocks.restore_candidate_indices_inplace_tl(output.shape[1], candidates.shape[1], block_size, False)(
+            output, candidates, compact
+        )
+    else:
+        from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_builder_indices import shared_long_rows
+
+        metadata, page_size, scope, shared_owners = native_long_target
+        shared_long_rows(
+            output,
+            compact,
+            metadata,
+            page_size,
+            output.shape[0],
+            scope,
+            candidates=candidates,
+            block_size=block_size,
+            owners=owners if shared_owners else None,
+        )
     if lengths is not None:
         torch.clamp(compact, max=output.shape[1], out=lengths.view_as(compact))
     return visible, owners, pages, compact, schedule
@@ -98,6 +112,7 @@ def select_c1(
     shared,
     *,
     plan=None,
+    native_long_target=None,
 ):
     import deep_select
 
@@ -148,12 +163,15 @@ def select_c1(
         state = shared.flashmla_c1_plan
         if state is None:
             return None
-        if state[0] != key:
+        source_key, sparse_plan, prebuilt = state
+        if source_key != key:
             raise RuntimeError("C1 candidate producer and consumers must share the same index K and page table")
-        if state[2]:
-            # The native remapper already bounds the column by the TopK width.
-            # A compact length above that width therefore needs no clamp kernel.
-            shared.flashmla_index_lengths = state[1][3]
+        if native_long_target is not None:
+            shared.flashmla_index_lengths = sparse_plan[3]
+            # The remapper bounds columns by TopK. Only a prebuilt, single-PP
+            # plan can skip filling the stable lengths used by other runners/PP.
+            if prebuilt:
+                lengths = None
         shared.flashmla_c1_plan = (
             key,
             _sparse_select(
@@ -162,12 +180,13 @@ def select_c1(
                 scale,
                 weights,
                 candidates,
-                state[1],
+                sparse_plan,
                 block_size,
                 output,
-                None if state[2] else lengths,
+                lengths,
+                native_long_target,
             ),
-            state[2],
+            prebuilt,
         )
     if layer not in _observed:
         _observed.add(layer)

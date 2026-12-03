@@ -606,6 +606,14 @@ class NPUModelRunner(GPUModelRunner):
                 if isinstance(module, DeepseekV41Compressor) and module.ratio == 2:
                     module.prepare_ring_compressor(self.max_num_tokens, self.device)
         prepare_v41_source_rope(self)
+        transfer = self.vllm_config.kv_transfer_config
+        if self.ascend_config.flashmla_native_kernel_path and (transfer is None or transfer.is_kv_consumer):
+            from vllm_ascend.models.deepseek_v41.flashmla_native.writer_warmup import prepare_decode_writers
+
+            capture_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
+            prepare_decode_writers(
+                self.model, self.input_buffers.positions.dtype, max(capture_sizes or [self.max_num_tokens])
+            )
         # Recreate along with KV initialization: profiling capture owns a
         # throwaway model state and must not leak event/buffer bindings.
         self.model_state.device_metadata = (

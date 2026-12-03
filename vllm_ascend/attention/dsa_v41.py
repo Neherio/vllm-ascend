@@ -437,6 +437,31 @@ class AscendDSAV41Impl:
         scatter_cache_sk(cache, metadata.slot_mapping, value)
 
     @staticmethod
+    def _native_decode_swa(attn, metadata):
+        return (
+            getattr(attn, "native_swa_decode_writer", False)
+            and metadata.global_metadata is None
+            and metadata.flashmla_decode_rows is not None
+            and metadata.flashmla_write_slots is not None
+        )
+
+    @staticmethod
+    def _write_projected_swa(attn, metadata, projected):
+        from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import fused_norm_rope_write, idle_dp_step
+
+        if not idle_dp_step():
+            rows = projected.shape[0]
+            fused_norm_rope_write(
+                attn.dsa_attn.swa_cache_layer.kv_cache,
+                metadata.flashmla_write_slots[:rows],
+                projected,
+                attn.kv_norm.weight,
+                attn.kv_norm.variance_epsilon,
+                metadata.flashmla_decode_rows[1][:rows],
+                attn.rotary_emb.flashmla_fused_table,
+            )
+
+    @staticmethod
     def _write_swa_cache_on_main_stream(attn, metadata):
         # Replicated-cache collectives and packaged A5 prefill/mixed writes
         # run on the current stream after the independent Q/KV work joins.
@@ -517,12 +542,15 @@ class AscendDSAV41Impl:
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                 else:
                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
-                kv = self._project_kv(attn, hidden_states, cos, sin)
+                if self._native_decode_swa(attn, local_metadata.swa):
+                    self._write_projected_swa(attn, local_metadata.swa, attn.wkv(hidden_states))
+                else:
+                    kv = self._project_kv(attn, hidden_states, cos, sin)
+                    self._write_swa_cache(attn, local_metadata.swa, kv)
             else:
                 q = qr = None
-                kv = hidden_states.new_empty((0, attn.head_dim))
-            # Empty PCP ranks still participate in the replicated-cache gather.
-            self._write_swa_cache(attn, local_metadata.swa, kv)
+                # Empty PCP ranks still participate in the replicated-cache gather.
+                self._write_swa_cache(attn, local_metadata.swa, hidden_states.new_empty((0, attn.head_dim)))
         prepared_indexer = None
         if q is not None:
             if not self._uses_flashmla_fusion(attn, local_metadata.swa):
@@ -672,25 +700,33 @@ class AscendDSAV41Impl:
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
+        native_swa = self._native_decode_swa(attn, swa_metadata)
         part3_start = main_stream.record_event()
         if kv_matmul_done is not None:
             main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
-            if strided_norm:
-                from vllm_ascend.models.deepseek_v41.front_qkv_handoff import normalize_strided_kv
+            if not native_swa:
+                if strided_norm:
+                    from vllm_ascend.models.deepseek_v41.front_qkv_handoff import normalize_strided_kv
 
-                kv = normalize_strided_kv(kv, attn.kv_norm.weight, attn.kv_norm.variance_epsilon)
-            else:
-                kv = attn.kv_norm(kv)
-            kv = kv.view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
+                    kv = normalize_strided_kv(kv, attn.kv_norm.weight, attn.kv_norm.variance_epsilon)
+                else:
+                    kv = attn.kv_norm(kv)
+                kv = kv.view(-1, 1, attn.head_dim)
+                self._apply_rotary(attn, kv, cos, sin)
             if not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+                if native_swa:
+                    self._write_projected_swa(attn, swa_metadata, kv)
+                else:
+                    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main:
-            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            if native_swa:
+                self._write_projected_swa(attn, swa_metadata, kv)
+            else:
+                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
         return q, qr
@@ -703,9 +739,16 @@ class AscendDSAV41Impl:
         compressor = attn.compressor
         compressor_metadata = local_metadata.compressor
         ratio = self.role.compress_ratio
+        use_fused_writer = getattr(attn, "fused_long_writer_ready", False) and self._mqa_decode_batch(
+            local_metadata.swa
+        )
+        if use_fused_writer:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import idle_dp_step
+
+            use_fused_writer = not idle_dp_step()
         if ratio == 1:
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            latent = compressor(hidden_states)
+            latent = compressor.wkv(hidden_states) if use_fused_writer else compressor(hidden_states)
             # C1 source positions are the current token positions. Reuse the
             # query RoPE selected by the SWA metadata builder instead of
             # indexing the global table a second time.
@@ -725,7 +768,9 @@ class AscendDSAV41Impl:
                 self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
                 kv = compressor.wkv(hidden_states_fp32)
                 score = compressor.wgate(hidden_states_fp32)
-            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+            latent = compressor.pool_projected(
+                kv, score, state_metadata, prev_rows=None, prev_row_indices=None, normalize=not use_fused_writer
+            )
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -746,9 +791,19 @@ class AscendDSAV41Impl:
             # Fused QW produced both activations on the current stream. The
             # auxiliary quantizer's output would need a new stream wait here.
             dense_indexer = prepared_indexer
-        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata, dense_indexer)
+        source_positions = None
+        if use_fused_writer:
+            # C2 uses the first position of each completed pair. The pool
+            # and the index-K consumer keep the original T rows.
+            source_positions = local_metadata.positions if ratio == 1 else state_metadata.c2_source_positions
+            assert source_positions is not None
+        self._write_compressed_caches(
+            attn, latent, source_cos, source_sin, global_metadata, dense_indexer, fused_positions=source_positions
+        )
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, dense_indexer=None):
+    def _write_compressed_caches(
+        self, attn, latent, source_cos, source_sin, metadata, dense_indexer=None, *, fused_positions=None
+    ):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
@@ -756,7 +811,20 @@ class AscendDSAV41Impl:
         source_cos = source_cos[:num_tokens]
         source_sin = source_sin[:num_tokens]
         index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
-        long_slots = compressor_metadata.cache.slot_mapping[:num_tokens]
+        if fused_positions is not None:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import fused_norm_rope_write
+
+            norm = attn.compressor.norm
+            latent = fused_norm_rope_write(
+                attn.long_kv_cache.kv_cache,
+                compressor_metadata.cache.flat_slot_mapping[:num_tokens],
+                latent,
+                norm.weight,
+                norm.variance_epsilon,
+                fused_positions[:num_tokens],
+                attn.rotary_emb.flashmla_fused_table,
+                return_norm=True,
+            )
         if dense_indexer is None:
             attn.indexer.update_keys(latent, index_slots, source_cos, source_sin)
         else:
@@ -767,10 +835,12 @@ class AscendDSAV41Impl:
                 source_sin,
                 dense_query=(dense_indexer.query_scale, dense_indexer.weights),
             )
+        if fused_positions is not None:
+            return
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         long_cache = attn.long_kv_cache.kv_cache
-        if long_cache.shape[-1] == FLASHMLA_FP4_ROW_BYTES and long_cache.dtype == torch.uint8:
+        if getattr(long_cache, "dtype", None) == torch.uint8 and long_cache.shape[-1] == FLASHMLA_FP4_ROW_BYTES:
             from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import write
 
             write(long_cache, compressor_metadata.cache.flat_slot_mapping[:num_tokens], latent)
@@ -786,7 +856,7 @@ class AscendDSAV41Impl:
         else:
             scatter_cache_sk(
                 attn.long_kv_cache.kv_cache,
-                long_slots,
+                compressor_metadata.cache.slot_mapping[:num_tokens],
                 latent.squeeze(1),
             )
 
@@ -795,6 +865,24 @@ class AscendDSAV41Impl:
         return get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL or (
             swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
         )
+
+    def _long_index_scope(self, shared):
+        return shared.flashmla_long_indices, self.role.index_source_layer, self.long_kv_source_prefix
+
+    def _c1_long_target(self, attn, metadata, context):
+        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        if swa_cache.shape[-1] != 528 or swa_cache.dtype != torch.uint8:
+            return None
+        long_meta, index_meta = metadata.attention, metadata.indexer.cache
+        # MQA's owner indexes the long KV group only when they use the same request coordinates.
+        long_requests = min(long_meta.block_table.shape[0], long_meta.query_start_loc.numel() - 1)
+        shared_owners = (
+            index_meta.num_reqs == long_requests
+            and index_meta.query_start_loc.data_ptr() == long_meta.query_start_loc.data_ptr()
+            and index_meta.query_start_loc.stride() == long_meta.query_start_loc.stride()
+        )
+        page_size = context[self.long_kv_source_prefix].kv_cache.shape[1]
+        return long_meta, page_size, self._long_index_scope(attn.shared_state), shared_owners
 
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
         num_tokens = positions.shape[0]
@@ -810,10 +898,6 @@ class AscendDSAV41Impl:
         context = get_forward_context().no_compile_layers
         source_layer = context[self.index_k_source_prefix]
         source_cache = source_layer.kv_cache
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
-            folded_name = self.index_k_source_prefix + "_folded"
-            folded_cache = context[folded_name].kv_cache
-            source_cache = (*source_cache, folded_cache)
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
@@ -839,6 +923,11 @@ class AscendDSAV41Impl:
             if self.role.compress_ratio == 1:
                 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c1_indexer import select_c1
 
+                native_long_target = None
+                # The dense plan belongs to the candidate source's SWA metadata.
+                # Each sparse layer maps against its own long KV consumer.
+                if not self.role.is_candidate_source:
+                    native_long_target = self._c1_long_target(attn, metadata, context)
                 selected = select_c1(
                     source_cache,
                     self.index_k_source_prefix,
@@ -854,6 +943,7 @@ class AscendDSAV41Impl:
                     attn.indexer.mqa_context,
                     shared,
                     plan=plan,
+                    native_long_target=native_long_target,
                 )
             else:
                 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import page_view, select
@@ -875,6 +965,19 @@ class AscendDSAV41Impl:
                 raise RuntimeError(f"MQA input contract failed for layer {self.role.layer_idx}")
             return selected
 
+        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+            folded = context[self.index_k_source_prefix + "_folded"].kv_cache
+            if attn.indexer.defer_folded_index_cache and not shared.folded_c1_ready:
+                from vllm_ascend.ops.triton.fold_indexer_cache import fold_visible_index_pages
+
+                # A local prefill/recompute can follow native Decode. Rebuild from
+                # all visible split pages once, before the first legacy QSLI reader.
+                index = metadata.indexer.cache
+                fold_visible_index_pages(
+                    source_cache, folded, index.block_table[: index.num_reqs], index.cache_seq_lens[: index.num_reqs]
+                )
+                shared.folded_c1_ready = True
+            source_cache = (*source_cache, folded)
         selected, candidates = attn.indexer.select_projected(
             prepared_indexer.query,
             prepared_indexer.weights,
@@ -915,13 +1018,7 @@ class AscendDSAV41Impl:
                 if compressed_lengths is None:
                     compressed_lengths = attn.shared_state.topk_lengths
             full_decode = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
-            long_index_scope = None
-            if self.role.has_long_context:
-                long_index_scope = (
-                    attn.shared_state.flashmla_long_indices,
-                    self.role.index_source_layer,
-                    self.long_kv_source_prefix,
-                )
+            long_index_scope = self._long_index_scope(attn.shared_state) if self.role.has_long_context else None
             return forward(
                 q,
                 swa_cache,
