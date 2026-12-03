@@ -352,6 +352,9 @@ class HardwareProfile:
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
 
+    # Vocab columns per first-pass tile for the greedy DSpark draft reduction.
+    dspark_greedy_argmax_block_size: int | None = None
+
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
 
@@ -505,6 +508,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A5: HardwareProfile(
             _device_type=AscendDeviceType.A5,
+            dspark_greedy_argmax_block_size=8192,
             # A5 uses CANN flash_attn by default. Step5 temporarily uses the
             # ecosystem FA3 operator because CANN flash_attn does not support it.
             # TODO: Route Step5 back to CANN flash_attn and remove this exception

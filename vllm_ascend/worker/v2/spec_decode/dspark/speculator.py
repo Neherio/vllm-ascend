@@ -34,6 +34,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -64,7 +65,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
     # the group-agreed capacity and trim the logits back (no _sample_sequential
-    # override, upstream sampling logic untouched).
+    # override). The A5 greedy reduction is selected in _sample_logits.
     _lmhead_tp_sample_draft_supported = True
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -116,6 +117,41 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self._lmhead_tp_wrap_draft_logits(model)
 
         return model
+
+    def _sample_logits(
+        self,
+        logits: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        step: int,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        block = get_current_hardware_profile().dspark_greedy_argmax_block_size
+        if (
+            block is None
+            or self.draft_logits is not None
+            or logits.device.type != "npu"
+            or logits.ndim != 2
+            or logits.dtype not in (torch.bfloat16, torch.float32)
+            or logits.shape[1] < block
+            or logits.stride(1) != 1
+        ):
+            return super()._sample_logits(logits, idx_map, sample_pos, step, bias)
+
+        from vllm.triton_utils import triton
+        from vllm.v1.worker.gpu.sample.greedy_argmax import _argmax_finish, _argmax_partial
+
+        self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
+        rows, vocab = logits.shape
+        ids = logits.new_empty((rows,), dtype=torch.int64)
+        if rows:
+            # Reduce without materializing a full-vocabulary NaN mask and masked copy.
+            splits = triton.cdiv(vocab, block)
+            values = logits.new_empty((rows, splits), dtype=torch.float32)
+            indices = logits.new_empty((rows, splits), dtype=torch.int32)
+            _argmax_partial[(rows, splits)](logits, values, indices, vocab, logits.stride(0), splits, block)
+            _argmax_finish[(rows,)](values, indices, ids, splits, triton.next_power_of_2(splits))
+        return self.model.map_draft_to_target(ids)
 
     def _lmhead_tp_wrap_draft_logits(self, model: torch.nn.Module) -> None:
         """Pad/trim the DSpark draft LM head around its collectives.
