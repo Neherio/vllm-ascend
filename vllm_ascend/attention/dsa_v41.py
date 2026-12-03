@@ -36,7 +36,6 @@ from vllm_ascend.attention.dsa_v1 import (
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
-from vllm_ascend.attention.dsv41_dsl.prolog import try_decode_prolog
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     maybe_save_kv_layer_to_connector,
@@ -458,15 +457,8 @@ class AscendDSAV41Impl:
             if hidden_states.shape[0]
             else (None, None)
         )
-        prolog_result = None
         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            prolog_result = try_decode_prolog(
-                self, attn, hidden_states, cos, sin, local_metadata.swa, dsv4_dsa_overlap_stream()
-            )
-            if prolog_result is None:
-                q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
-            else:
-                q, qr = prolog_result
+            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
@@ -484,8 +476,7 @@ class AscendDSAV41Impl:
             self._write_swa_cache(attn, local_metadata.swa, kv)
         prepared_indexer = None
         if q is not None:
-            if prolog_result is None:
-                self._apply_rotary(attn, q, cos, sin)
+            self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
@@ -919,7 +910,6 @@ class AscendDSAV41Impl:
             attn, hidden_states, metadata, forward_context.attn_metadata
         )
         num_tokens = metadata.swa.num_actual_tokens
-        projected_from_context = False
         if num_tokens:
             positions = metadata.positions[:num_tokens]
             cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
@@ -927,23 +917,11 @@ class AscendDSAV41Impl:
                 attn, positions, metadata, prepared_indexer=prepared_indexer
             )
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
-            if (
-                self.enable_deepgemm_wo_projection
-                and metadata.swa.num_prefills == 0
-                and num_tokens == hidden_states.shape[0]
-            ):
-                from vllm_ascend.attention.deepgemm_wo_projection import try_project_wo
-
-                projected_from_context = try_project_wo(
-                    attn.dsa_attn.dsa_attn.impl, attention_output, output, inverse_rope=(cos, sin)
-                )
-            if not projected_from_context:
-                AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
+            AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
-        if not projected_from_context:
-            self._project_output(attn, attention_output, hidden_states, projected=output)
+        self._project_output(attn, attention_output, hidden_states, projected=output)
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
         return output
 

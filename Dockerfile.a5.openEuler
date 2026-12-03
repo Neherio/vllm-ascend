@@ -87,8 +87,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     python3 -m pip install -e '/vllm-workspace/vllm-ascend[deepgemm]' --extra-index-url ${PYTORCH_INDEX_URL} && \
     python3 -m pip cache purge
 
-# Arena imports cannbot_dsl from the PyPI distribution cannbotdsl==0.8.2.
-# The AOT build below imports cannbotdsl from the SDK distribution cannbot-dsl.
+# Install cannbot wheels from the Ascend mirror
 RUN case "$(uname -m)" in \
   aarch64|x86_64) \
     PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" \
@@ -96,13 +95,6 @@ RUN case "$(uname -m)" in \
     python3 -m pip cache purge ;; \
   *) echo "Unsupported architecture: $(uname -m)" && exit 1 ;; \
 esac
-
-# Install precompiled DSV4.1 Decode kernels. The compiler only needs the CANN SDK.
-RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    wheelhouse="$(mktemp -d)" && \
-    python3 /vllm-workspace/vllm-ascend/tools/dsv41_dsl/build_wheel.py --output "$wheelhouse" && \
-    python3 -m pip install --no-index --no-deps "$wheelhouse"/dsv41_dsl_kernels-*.whl && \
-    mkdir -p /opt/vllm-ascend/wheels && mv "$wheelhouse"/*.whl /opt/vllm-ascend/wheels/ && rmdir "$wheelhouse"
 
 # ===== Install FLA =====
 ARG FLA_VERSION="26.11.0.dev20261126"
