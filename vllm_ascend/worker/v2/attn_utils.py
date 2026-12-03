@@ -429,6 +429,7 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
+    flashmla_swa_batch = []
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
@@ -595,6 +596,7 @@ def build_attn_metadata(
                     skip_ring_state_update=skip_ring_state_update,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
+                    flashmla_swa_batch=flashmla_swa_batch,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
@@ -627,6 +629,10 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+    if flashmla_swa_batch:
+        from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_batch_swa import flush_swa_groups
+
+        flush_swa_groups(flashmla_swa_batch)
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()

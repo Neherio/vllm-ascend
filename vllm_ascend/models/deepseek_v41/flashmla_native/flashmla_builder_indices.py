@@ -170,6 +170,17 @@ def _geometry(indices, lengths, pages, page_size, tokens):
     return indices, indices if lengths is None else lengths, spec
 
 
+def reserve_swa_rows(buffers,max_tokens,padded,tokens,device):
+    if padded not in buffers:
+        buffers[padded] = (
+            torch.empty((max_tokens, padded), device=device, dtype=torch.int32),
+            torch.empty(max_tokens, device=device, dtype=torch.int32),
+            torch.empty(max_tokens, device=device, dtype=torch.bool),
+            torch.empty(max_tokens, device=device, dtype=torch.int32),
+        )
+    return tuple(value[:tokens] for value in buffers[padded])
+
+
 def build_swa_rows(req, buffers, max_tokens, long_topk, *, write_slots=None):
     tokens = req.num_input_tokens
     positions = req.positions[:tokens]
@@ -184,14 +195,7 @@ def build_swa_rows(req, buffers, max_tokens, long_topk, *, write_slots=None):
         tokens,
     )
     padded = spec[1]
-    if padded not in buffers:
-        buffers[padded] = (
-            torch.empty((max_tokens, padded), device=positions.device, dtype=torch.int32),
-            torch.empty(max_tokens, device=positions.device, dtype=torch.int32),
-            torch.empty(max_tokens, device=positions.device, dtype=torch.bool),
-            torch.empty(max_tokens, device=positions.device, dtype=torch.int32),
-        )
-    physical, safe_positions, invalid, long_lengths = (value[:tokens] for value in buffers[padded])
+    physical, safe_positions, invalid, long_lengths = reserve_swa_rows(buffers,max_tokens,padded,tokens,positions.device)
     source_rows = min(slots.numel(), positions.numel(), indices.shape[0], lengths.shape[0])
     _flashmla_build_swa_rows[(min(tokens, 32),)](
         ends,

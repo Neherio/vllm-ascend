@@ -1568,9 +1568,18 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         self._max_tokens, dtype=torch.int32, device=req.positions.device
                     )
                 write_slots = self._flashmla_write_slots[: req.num_input_tokens]
-                rows = build_swa_rows(
-                    req, self._flashmla_row_buffers, self._max_tokens, req.flashmla_long_topk, write_slots=write_slots
-                )
+                pending = kwargs.get("flashmla_swa_batch")
+                if pending is not None:
+                    from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_batch_swa import can_batch
+                if pending is not None and can_batch(req, self):
+                    from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_builder_indices import reserve_swa_rows
+
+                    rows = reserve_swa_rows(self._flashmla_row_buffers,self._max_tokens,128,req.num_input_tokens,req.positions.device)
+                    pending.append((self,req,rows,write_slots))
+                else:
+                    rows = build_swa_rows(
+                        req, self._flashmla_row_buffers, self._max_tokens, req.flashmla_long_topk, write_slots=write_slots
+                    )
                 prepared = (rows, write_slots)
                 self.common_v41_metadata[key] = prepared
             req.flashmla_decode_rows, req.flashmla_write_slots = prepared
