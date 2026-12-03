@@ -19,11 +19,16 @@
 import copy
 import inspect
 from collections.abc import Callable
+from contextvars import ContextVar
+from functools import wraps
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
+
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
@@ -63,6 +68,36 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
         "vllm_ascend.worker.v2.spec_decode.standalone_ar.speculator.AscendStandaloneARSpeculator"
     ),
 }
+
+
+greedy_batch_temperature: ContextVar[torch.Tensor | None] = ContextVar("greedy_batch_temperature", default=None)
+
+
+def with_greedy_spec_batch(sample):
+    """Expose the host-known greedy mode while the upstream sampler processes this batch."""
+    @wraps(sample)
+    def sample_batch(runner, hidden_states, input_batch, grammar_output):
+        if (
+            not input_batch.num_draft_tokens
+            or runner.rejection_sampler is None
+            or runner.speculative_config.method != "dspark"
+            or runner.rejection_sampler.enable_adaptive_verification
+            or get_ascend_device_type() != AscendDeviceType.A5
+        ):
+            return sample(runner, hidden_states, input_batch, grammar_output)
+
+        temperatures = runner.rejection_sampler.sampler.sampling_states.temperature
+        requests = input_batch.idx_mapping_np[: input_batch.num_reqs]
+        # The same host mirror drives upstream temperature processing. Reading
+        # it here avoids synchronizing the NPU and keeps mixed batches intact.
+        greedy_temperature = temperatures.gpu if (temperatures.np[requests] == 0).all() else None
+        token = greedy_batch_temperature.set(greedy_temperature)
+        try:
+            return sample(runner, hidden_states, input_batch, grammar_output)
+        finally:
+            greedy_batch_temperature.reset(token)
+
+    return sample_batch
 
 
 def init_speculator(

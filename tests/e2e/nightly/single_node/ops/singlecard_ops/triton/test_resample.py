@@ -1090,3 +1090,77 @@ def test_entropy_verify_uses_unscaled_recovery():
     assert selected.sum() > num_reqs // 4
     assert (sampled[selected, 0] == 1).all()
     _assert_distribution(sampled[selected, 1], torch.tensor([0.0, 0.4, 0.6, 0.0]))
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="A5 DSpark greedy verifier")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_dspark_all_greedy_verify_matches_general_sampler(monkeypatch, dtype, synthetic):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from vllm_ascend.worker.v2.spec_decode import greedy_batch_temperature, with_greedy_spec_batch
+    from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as impl
+
+    lengths = [1, 4, 3, 2]
+    state_rows = [2, 4, 1, 3]
+    cu = _cu_num_logits(lengths)
+    mapped = _expanded_mapping(lengths, state_rows)
+    local_pos = torch.tensor([i for length in lengths for i in range(length)], dtype=torch.int32, device=DEVICE)
+    request_ids = torch.tensor(state_rows, dtype=torch.int32, device=DEVICE)
+    temperature, seeds = _request_state_tensors(state_rows, [0.0] * len(lengths))
+    # A nonzero inactive request tests that host dispatch uses the active mapping.
+    cpu_temperature = np.zeros(5, dtype=np.float32)
+    cpu_temperature[0] = 1.0
+    active = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=cpu_temperature, gpu=temperature))
+    )
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark"),
+        rejection_sampler=SimpleNamespace(sampler=active, enable_adaptive_verification=False),
+    )
+    batch = SimpleNamespace(num_draft_tokens=6, num_reqs=4, idx_mapping_np=np.array(state_rows))
+    vocab = 16401
+    logits = torch.full((sum(lengths), vocab + 3), -float("inf"), dtype=dtype)[:, :vocab]
+    logits[:, [8, 1025, 8193]] = 1.0
+    logits[0, :1024] = float("nan")
+    logits[4, :] = float("nan")
+    logits[5, :] = -float("inf")
+    logits[6, [1024, 8192]] = float("inf")
+    logits = logits.to(DEVICE)
+    draft = torch.tensor([0, 0, 8, 8, 8, 0, -1, 8, 0, 8193], dtype=torch.int64, device=DEVICE)
+    pos = torch.arange(sum(lengths), dtype=torch.int64, device=DEVICE) + 12377
+    rates = torch.tensor([0.95, 0.8, 0.55], device=DEVICE) if synthetic else None
+
+    def sample():
+        return rejection_sample(
+            logits, None, draft, cu, pos, request_ids, mapped, local_pos, temperature, seeds, 3, rates,
+            use_entropy_verify=False,
+        )
+
+    expected, expected_count = sample()
+    launched = []
+    original = impl.greedy_verify
+
+    def counted(*args):
+        launched.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(impl, "greedy_verify", counted)
+
+    @with_greedy_spec_batch
+    def from_runner(runner, hidden_states, input_batch, grammar_output):
+        return sample()
+
+    actual, count = from_runner(runner, None, batch, None)
+    assert len(launched) == 1 and greedy_batch_temperature.get() is None
+    torch.testing.assert_close(count.cpu(), expected_count.cpu(), rtol=0, atol=0)
+    valid = torch.arange(4)[None, :] < count.cpu()[:, None]
+    torch.testing.assert_close(actual.cpu()[valid], expected.cpu()[valid], rtol=0, atol=0)
+
+    # A random request in the very next batch must select the general path.
+    cpu_temperature[state_rows[0]] = 1.0
+    temperature[state_rows[0]] = 1.0
+    from_runner(runner, None, batch, None)
+    assert len(launched) == 1 and greedy_batch_temperature.get() is None

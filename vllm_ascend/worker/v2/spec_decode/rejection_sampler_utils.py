@@ -39,7 +39,9 @@ from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _entropy_partials_kernel,
     _entropy_verify,
 )
+from vllm_ascend.ops.triton.spec_decode.greedy_verify import greedy_verify
 from vllm_ascend.ops.triton.spec_decode.resample import resample
+from vllm_ascend.worker.v2.spec_decode import greedy_batch_temperature
 
 _ENTROPY_EPSILON = 1e-10
 
@@ -413,6 +415,28 @@ def rejection_sample(
         # In some cases (e.g. MiMo v2.5 Pro + DFlash) the target model's
         # vocab size is larger than the draft's due to padding.
         vocab_size = min(vocab_size, draft_logits.size(-1))
+
+    if (
+        greedy_batch_temperature.get() is temperature
+        and not use_entropy_verify
+        and not use_block_verification
+        and num_reqs > 0
+        and num_logits > 0
+        and vocab_size > 0
+        and target_logits.stride(-1) == 1
+        and (not has_draft_logits or draft_logits.stride(-1) == 1)
+    ):
+        return greedy_verify(
+            target_logits,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            seed,
+            num_speculative_steps,
+            synthetic_conditional_rates,
+            vocab_size,
+        )
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential
