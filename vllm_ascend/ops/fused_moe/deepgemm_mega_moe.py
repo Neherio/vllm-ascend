@@ -85,8 +85,6 @@ class DeepGemmExperts:
         if get_tensor_model_parallel_world_size() != 1:
             raise ValueError("DeepGEMM MegaMoE requires TP1")
         group = get_ep_group()
-        if layer.router is not None and layer.router.eplb_state is not None:
-            raise ValueError("The EPLB router requires per-forward expert counts from DeepGEMM")
         if getattr(config.parallel_config, "expert_placement_strategy", "linear") != "linear":
             raise ValueError("DeepGEMM requires linear expert placement")
         if config.parallel_config.use_ubatching:
@@ -98,6 +96,9 @@ class DeepGemmExperts:
         moe = layer.moe_config
         if getattr(moe.activation, "value", moe.activation) != "silu":
             raise ValueError("MegaMoE requires SwiGLU")
+        eplb_enabled = layer.router is not None and layer.router.eplb_state is not None
+        if moe.num_experts != moe.num_logical_experts and not eplb_enabled:
+            raise ValueError("MegaMoE expert replicas require an EPLB router")
 
         self.hidden = layer.w2_weight.shape[1]
         self.intermediate = layer.w13_weight.shape[1] // 2
@@ -108,6 +109,12 @@ class DeepGemmExperts:
         self.low_latency = get_ascend_config().deepgemm_mega_moe_low_latency
         if self.low_latency and self.max_tokens > 4096:
             raise ValueError("Explicit DeepGEMM low latency requires max_num_batched_tokens <= 4096")
+        self.expert_tokens = (
+            torch.empty(moe.num_local_experts, dtype=torch.int32, device=layer.w2_weight.device)
+            if eplb_enabled
+            else None
+        )
+        self.zero_expert_tokens = torch.zeros_like(self.expert_tokens) if eplb_enabled else None
         deep_gemm = load_deepgemm()
         self.kernel = deep_gemm.fp8_fp4_mega_moe
         self.mega_gate = deep_gemm.bf16_mega_gate if get_ascend_config().enable_deepgemm_mega_gate else None
@@ -351,6 +358,9 @@ class DeepGemmExperts:
                 routed_weights.copy_(topk_weights)
             else:
                 torch.mul(topk_weights, routed_scale, out=routed_weights)
+        if self.expert_tokens is not None:
+            # The native kernel accumulates. Reset each forward with a same-device DMA copy.
+            self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
         self.kernel(
             out,
             (layer.w13_weight, layer.w13_weight_scale),
@@ -358,9 +368,10 @@ class DeepGemmExperts:
             self.buffer,
             shared_l1_weights=self.shared_l1_weights,
             shared_l2_weights=self.shared_l2_weights,
+            cumulative_local_expert_recv_stats=self.expert_tokens,
             activation_clamp=self.activation_clamp,
             low_latency=self.low_latency,
         )
         # Shared experts execute inside this kernel, so no side-stream
         # milestones are needed by the framework.
-        return FusedExpertsResult(routed_out=out)
+        return FusedExpertsResult(routed_out=out, expert_tokens=self.expert_tokens)

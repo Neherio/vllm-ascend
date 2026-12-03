@@ -41,6 +41,7 @@ def mega_mhc_into(
     *,
     out_fp8: torch.Tensor | None = None,
     out_scale: torch.Tensor | None = None,
+    out_gemm_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Write optional E4M3FN output and packed E8M0 scales into the caller's buffers.
 
@@ -48,7 +49,7 @@ def mega_mhc_into(
     64 input channels. A caller using graph capture must declare both writes
     in its outer custom op.
     """
-    if (out_fp8 is None) != (out_scale is None):
+    if (out_fp8 is None) != (out_scale is None and out_gemm_scale is None):
         raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
     new_residual, y, new_post, new_comb, new_pre = _new_outputs(x, residual, pre, post, comb)
     load_deepgemm().mega_mhc(
@@ -76,6 +77,7 @@ def mega_mhc_into(
         y_bf16=y,
         y_fp8=out_fp8,
         y_routed_sf=out_scale,
+        y_gemm_sf=out_gemm_scale,
     )
     return new_residual, y, new_post, new_comb, new_pre
 

@@ -105,6 +105,7 @@ from .cache_config import (
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    use_flashmla_native_cache,
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
@@ -638,12 +639,17 @@ class DeepseekV41SharedAttentionState:
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
+        self.flashmla_long_indices = {}
+        self.flashmla_c1_plan = None
+        self.flashmla_prefill_segments = {}
 
     def reset(self):
         # Source layers overwrite the active rows before any consumer reads
-        # them. Keeping the storage intact avoids replay depending on Python
-        # state mutation and preserves a fixed address for ACL Graph.
-        return None
+        # them. The map is local to a forward or graph capture. Captured
+        # readers keep their tensor addresses across replay.
+        self.flashmla_long_indices.clear()
+        self.flashmla_c1_plan = None
+        self.flashmla_prefill_segments.clear()
 
 
 def _latest_source(layer_idx: int, sources: tuple[int, ...]) -> int | None:
@@ -738,7 +744,12 @@ class V41PPCacheHandler(PPDependencyTransport):
         for source in sorted(set(incoming.cache_sources + outgoing.cache_sources)):
             ratio = config.compress_ratios[source]
             block_size = vllm_config.cache_config.block_size
-            long_spec = make_mla_cache_spec(block_size=block_size, head_size=config.head_dim, compress_ratio=ratio)
+            long_spec = make_mla_cache_spec(
+                block_size=block_size,
+                head_size=config.head_dim,
+                compress_ratio=ratio,
+                flashmla_native=use_flashmla_native_cache(vllm_config),
+            )
             index_spec = make_index_cache_spec(
                 block_size=block_size, head_size=config.index_head_dim, compress_ratio=ratio
             )
@@ -819,6 +830,8 @@ def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer,
 class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
+    supports_flashmla_native = True
+
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False):
         block_size = cache_config.block_size
         spec = make_swa_cache_spec(
@@ -828,6 +841,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             dtype=dtype,
             cache_dtype=cache_config.cache_dtype,
             bounded_replay=bounded_replay,
+            flashmla_native=(self.supports_flashmla_native and use_flashmla_native_cache(get_current_vllm_config())),
         )
         super().__init__(get_current_vllm_config(), prefix, spec)
         self.head_dim = head_dim
@@ -875,6 +889,7 @@ class DeepseekV41SWAAttention(nn.Module):
             original_max_position_embeddings=max_position_embeddings,
             apply_yarn_scaling=use_yarn,
             rope_groups=["default"],
+            flashmla_native=use_flashmla_native_cache(vllm_config) and self.swa_cache_cls.supports_flashmla_native,
         )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
         swa_cache_layer = self.swa_cache_cls(
@@ -974,6 +989,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     block_size=block_size,
                     head_size=width,
                     compress_ratio=role.compress_ratio,
+                    flashmla_native=use_flashmla_native_cache(vllm_config),
                 ),
             )
         self.compressor = (
@@ -1018,9 +1034,9 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         )
         context[self.v41_layer_name] = self
 
-    def forward(self, positions, hidden_states, llama_4_scaling=None):
+    def forward(self, positions, hidden_states, llama_4_scaling=None, projected=None):
         output = torch.empty_like(hidden_states)
-        torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
+        torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name, projected)
         return output
 
     def write_kv(self, hidden_states):
@@ -1163,7 +1179,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         else:
             projection, scale, base = self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base
             gamma = self.post_attention_layernorm.weight
-        return mega_mhc(
+        op = mega_mhc
+        extra = ()
+        if for_attention and hasattr(self.self_attn, "front_qkv_nt"):
+            from .front_qkv_handoff import mhc_qkv
+
+            op = mhc_qkv
+            extra = (self.self_attn.front_qkv_nt, self.self_attn.front_qkv_sf)
+        return op(
             x,
             residual,
             pre,
@@ -1176,6 +1199,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.norm_eps,
             self.hc_eps,
             self.hc_sinkhorn_iters,
+            *extra,
         )
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
@@ -1205,6 +1229,7 @@ class DeepseekV41DecoderLayer(nn.Module):
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         residual = hidden_states
+        projected = None
         if attention_inputs is None:
             x, attn_post, attn_comb, attn_pre = self.hc_pre(
                 hidden_states,
@@ -1215,10 +1240,12 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
             x = self.input_layernorm(x)
         else:
-            x, attn_post, attn_comb, attn_pre = attention_inputs
+            x, attn_post, attn_comb, attn_pre, *extra = attention_inputs
+            if extra:
+                projected = extra[0]
         if use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        x = self.self_attn(positions, x, llama_4_scaling)
+        x = self.self_attn(positions, x, llama_4_scaling, projected=projected)
         if use_sequence_parallel:
             x = sp_reduce_scatter(x)
         fused_ffn = None
@@ -1269,10 +1296,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             and next_layer._supports_mega_mhc(x, residual, next_layer.input_layernorm)
         ):
             # Carry both the materialized residual (for aux states) and the prepared attention input.
-            hidden_states, x, attn_post, attn_comb, attn_pre = next_layer._mega_mhc(
+            hidden_states, x, attn_post, attn_comb, attn_pre, *extra = next_layer._mega_mhc(
                 x, residual, ffn_pre, ffn_post, ffn_comb, for_attention=True
             )
-            return hidden_states, ffn_pre, (x, attn_post, attn_comb, attn_pre)
+            return hidden_states, ffn_pre, (x, attn_post, attn_comb, attn_pre, *extra)
         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
         if next_layer is not None:
             return hidden_states, ffn_pre, None
@@ -1592,6 +1619,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 and not self.engram_rotated
                 and all(self.layers[i].engram.supports_packed_lookup() for i in self.local_engram_layer_ids)
             )
+            if self._engram_use_packed_wkv:
+                from tile_kernels.engram import fused_weight
+
+                for layer_id in self.local_engram_layer_ids:
+                    gate = self.layers[layer_id].engram
+                    gate.register_buffer(
+                        "hbm_gate_weight", fused_weight(gate.q_weight, gate.k_weight), persistent=False
+                    )
         except BaseException:
             if self._engram_edp_buffer is not None:
                 self._engram_edp_buffer.close()
@@ -1721,7 +1756,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         def publish_mask():
             if mask_output_buffer is not None:
                 mask_output_buffer[: mask.numel()].copy_(mask)
-                mask_output_buffer[mask.numel() : output_tokens].zero_()
+                mask_output_buffer[mask.numel() : output_tokens].fill_(self._engram_use_packed_wkv)
             if mask_ready_event is not None:
                 mask_ready_event.record(torch.npu.current_stream())
 
@@ -1735,8 +1770,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 # idle DP steps must not read real table entries. This device
                 # count changes on replay; never specialize on capture dummy.
                 dead = dead | (torch.arange(input_ids.shape[0], device=device) >= valid_token_count)
-            # Publish the keep mask before hashing and table communication.
-            mask = ~dead
+            # The packed TileKernels gate consumes a blocked-token mask.
+            mask = dead if self._engram_use_packed_wkv else ~dead
             if token_indices is not None:
                 mask = mask.index_select(0, token_indices)
             publish_mask()
@@ -1759,6 +1794,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         elif participates:
             assert hash_state is not None
             hashes, mask = hash_state.dummy_hashes(input_ids)
+            if self._engram_use_packed_wkv:
+                mask = ~mask
             publish_mask()
         else:
             publish_mask()
@@ -1771,8 +1808,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             # Row-sharded EDP tables fetch remote rows directly from DeepEP;
             # the ordinary head-sharded path still gathers hashes once for all
             # local layers.
-            gathered = hashes if row_sharded else gather_engram_hashes(
-                hashes, dp_shared_memory=self.engram_dp_shared_memory
+            gathered = (
+                hashes if row_sharded else gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
             )
             if len(layer_ids) != len(config.engram_layer_ids):
                 # Hash slots remain global; the reader batches only this stage's tables.
@@ -2475,9 +2512,17 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if not self.model.has_engram:
-            return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
+            loaded = self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
+        else:
+            loaded = self._load_weights_with_engram(weights)
+        from .front_qkv_handoff import prepare_layers
+
+        prepare_layers(self.model.layers)
+        return loaded
+
+    def _load_weights_with_engram(self, weights):
         try:
-            loaded = self._load_model_weights(
+            return self._load_model_weights(
                 (name, tensor) for name, tensor in weights if self._is_milestone_weight(name)
             )
         except EngramSharedLoadError as load_error:
@@ -2485,7 +2530,6 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             # path; release all of that group's preallocated tables together.
             _rollback_local_engram_tables(self, load_error)
             raise
-        return loaded
 
     def set_moe_parameters(self):
         self.expert_weights = []

@@ -2269,10 +2269,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         # reserves OTP storage during construction, before KV memory profiling.
         pass
 
-    def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
+    def _wo_a_bmm(self, o_proj_input: torch.Tensor, act_scale: torch.Tensor | None = None) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
         if self.support_fp8_attention and _has_weight_scale(self.wo_a):
-            o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
+            if act_scale is None:
+                o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
+            elif act_scale.dtype == torch.int16:
+                # FlashMLA decode packs the two MX scale bytes into each word.
+                act_scale = act_scale.contiguous().view(torch.uint8).unflatten(-1, (-1, 2))
             return torch_npu.npu_transpose_quant_batchmatmul(
                 o_proj_input,
                 self.wo_a.weight,
@@ -2343,7 +2347,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             (exchange_num_tokens, self.wo_b.output_size), dtype, device
         )
 
-    def _forward_o_proj(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    def _forward_o_proj(
+        self,
+        o_proj_input: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        act_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         num_tokens = o_proj_input.shape[0]
         group_hidden_dim = o_proj_input.shape[1] * o_proj_input.shape[2] // self.n_local_groups
         o_proj_input = o_proj_input.view(num_tokens, self.n_local_groups, group_hidden_dim)
@@ -2409,7 +2419,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             dist.reduce_scatter_tensor(self._oproj_rs_out_buf, o_proj_output, group=oproj_group.device_group)
             output[...] = self._oproj_rs_out_buf[:num_tokens]
         else:
-            o_proj_input = self._wo_a_bmm(o_proj_input)
+            if act_scale is None:
+                o_proj_input = self._wo_a_bmm(o_proj_input)
+            else:
+                o_proj_input = self._wo_a_bmm(o_proj_input, act_scale)
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
             output[...] = self.wo_b(o_proj_input)
         return output

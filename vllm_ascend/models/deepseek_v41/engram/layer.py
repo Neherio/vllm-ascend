@@ -17,6 +17,31 @@ from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 from .common import engram_gate
 
 
+@torch.library.custom_op("vllm_ascend::dsv41_hbm_engram_gate", mutates_args=())
+def hbm_engram_gate(
+    hidden: torch.Tensor, kv: torch.Tensor, weight: torch.Tensor, blocked: torch.Tensor, eps: float
+) -> torch.Tensor:
+    from tile_kernels.engram import engram_gate_fwd
+
+    heads, dim = hidden.shape[1:]
+    return engram_gate_fwd(
+        hidden,
+        kv.unflatten(-1, (heads + 1, dim)),
+        weight,
+        None,
+        eps,
+        1e-6,
+        save_for_backward=False,
+        image_token_mask=blocked,
+        inplace=False,
+    )[0]
+
+
+@hbm_engram_gate.register_fake
+def _fake_hbm_engram_gate(hidden, kv, weight, blocked, eps):
+    return torch.empty_like(hidden)
+
+
 class AscendEngram(nn.Module):
     """Consume rows prepared by the v1 runner in the checkpoint residual basis."""
 
@@ -53,6 +78,8 @@ class AscendEngram(nn.Module):
     ) -> torch.Tensor:
         if isinstance(rows, tuple):
             kv = self.wkv.quant_method.apply(self.wkv, rows, bias=None)
+            if hasattr(self, "hbm_gate_weight"):
+                return hbm_engram_gate(hidden_states, kv, self.hbm_gate_weight, token_mask, self.eps)
         else:
             kv = self.wkv(rows)
         if hidden_states.device.type == "npu":

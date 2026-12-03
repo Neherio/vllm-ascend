@@ -84,16 +84,14 @@ def pack_activation_scale(scale: torch.Tensor) -> torch.Tensor:
     return words.permute(1, 2, 0).contiguous().permute(2, 0, 1)
 
 
-def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor) -> bool:
-    """Consume BF16 after inverse RoPE and write BF16 into the caller's output."""
+def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor, *, packed_scale: torch.Tensor | None = None) -> bool:
+    """Project BF16 or native FlashMLA FP8 activations into the caller's output."""
     m = x.shape[0]
     if (
         not 0 < m <= _WO_MAX_ROWS
         or x.device.type != "npu"
         or not projector.support_fp8_attention
         or projector.enable_pcp_o_proj_weight_sharding
-        or x.dtype != torch.bfloat16
-        or x.shape != (m, 64, 512)
         or not x.is_contiguous()
         or out.dtype != torch.bfloat16
         or out.shape != (m, 5120)
@@ -108,6 +106,23 @@ def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor) -> bool:
 
     from vllm_ascend.ops.deepgemm import load_deepgemm
 
-    fp8, scale = torch_npu.npu_dynamic_mx_quant(x.view(m, 8, 4096), dst_type=torch.float8_e4m3fn)
-    load_deepgemm().experimental.v41f_wv_o_proj((fp8, pack_activation_scale(scale)), wo_a, wo_b, out)
+    if packed_scale is None:
+        if x.dtype != torch.bfloat16 or x.shape != (m, 64, 512):
+            return False
+        fp8, scale = torch_npu.npu_dynamic_mx_quant(x.view(m, 8, 4096), dst_type=torch.float8_e4m3fn)
+        operands = fp8, pack_activation_scale(scale)
+    else:
+        if (
+            x.dtype != torch.float8_e4m3fn
+            or x.shape != (m, 8, 4096)
+            or packed_scale.device != x.device
+            or packed_scale.dtype != torch.int16
+            or packed_scale.shape != (m, 8, 64)
+            or packed_scale.stride(0) != 1
+            or packed_scale.stride(2) < m
+            or packed_scale.stride(1) != 64 * packed_scale.stride(2)
+        ):
+            return False
+        operands = x, packed_scale
+    load_deepgemm().experimental.v41f_wv_o_proj(operands, wo_a, wo_b, out)
     return True

@@ -42,7 +42,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     combine_sampled_and_draft_tokens,
@@ -1385,7 +1384,6 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
-    @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
         num_tokens: int,
@@ -1397,9 +1395,11 @@ class NPUModelRunner(GPUModelRunner):
         is_profile: bool = False,
         **kwargs,
     ):
-        """Balanced dummy routing for adaptive-verification profiling; EPLB
-        steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
-        ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
+        """Keep the parent runner's EPLB sampling and step in the same scope.
+
+        The lmhead TP join remains inside ``execute_model`` so that it precedes
+        the draft forward performed by the parent dummy run.
+        """
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
@@ -1424,7 +1424,7 @@ class NPUModelRunner(GPUModelRunner):
                 skip_attn=skip_attn,
                 uniform_decode=uniform_decode,
                 context_len=context_len,
-                skip_eplb=True,
+                skip_eplb=skip_eplb,
                 is_profile=is_profile,
                 **kwargs,
             )

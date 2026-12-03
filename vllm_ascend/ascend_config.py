@@ -697,6 +697,8 @@ class AscendConfig:
     enable_deepgemm_c2_projection: bool = False
     enable_deepgemm_lmhead: bool = False
     enable_deepgemm_mqa_indexer: bool = False
+    enable_deepgemm_qkv_projection: bool = False
+    flashmla_native_kernel_path: str | None = None
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this

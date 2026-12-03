@@ -241,6 +241,8 @@ class ComplexExpRotaryEmbedding(nn.Module):
         base: int,
         scaling_factor: float,
         rope_groups: list[str] | None = None,
+        *,
+        flashmla_native: bool = False,
         **extra_kwargs,
     ) -> None:
         super().__init__()
@@ -299,6 +301,12 @@ class ComplexExpRotaryEmbedding(nn.Module):
         full_rope_cos, full_rope_sin = _ROPE_STATE.full_rope_cache[config_key]
         self.register_buffer("full_rope_cos", full_rope_cos, persistent=False)
         self.register_buffer("full_rope_sin", full_rope_sin, persistent=False)
+        if flashmla_native and rotary_dim == 64:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_attention import fused_rope_table
+
+            self.register_buffer(
+                "flashmla_fused_table", fused_rope_table(full_rope_cos, full_rope_sin), persistent=False
+            )
 
         use_eagle = (
             vllm_config is not None

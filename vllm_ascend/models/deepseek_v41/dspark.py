@@ -89,6 +89,10 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     ``DeepseekV41DraftSWASpec`` exists only to identify the draft cache.
     """
 
+    # The draft preinserts context through the original r148 packed writer.
+    supports_flashmla_native = True
+    is_flashmla_native_draft = True
+
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
@@ -264,6 +268,13 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             return
         cache = attn.dsa_attn.swa_cache_layer
         values = shared_kv.squeeze(1)
+        if cache.kv_cache.dtype == torch.uint8 and cache.kv_cache.shape[-1] == 528:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import write
+
+            if slot_mapping.ndim != 1 or slot_mapping.shape[0] != values.shape[0]:
+                raise ValueError("Native DSpark SWA preinsert requires one physical slot per KV row")
+            write(cache.kv_cache, slot_mapping, values)
+            return
         if attn.packed_cache_ops is not None:
             # A5's cache is physically packed and must be updated through the
             # device-routed writer.  The draft proposer already supplies linear
@@ -639,6 +650,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         for module in self.modules():
             if isinstance(module, DeepseekV41Compressor) and module.decode_weight is not None:
                 module.refresh_packed_c2()
+        from .front_qkv_handoff import prepare_layers
+
+        prepare_layers(self.model.layers.values(), kind="mtp")
         return loaded_params
 
     def _remap_checkpoint_name(self, name: str) -> str | None:

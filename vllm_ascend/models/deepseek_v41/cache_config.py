@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -42,14 +43,42 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
+def use_flashmla_native_cache(vllm_config: VllmConfig) -> bool:
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if not additional_config.get("flashmla_native_kernel_path"):
+        return False
+    parallel = vllm_config.parallel_config
+    finegrained_tp = get_ascend_config().finegrained_tp_config
+    if (
+        not uses_a5_packed_cache()
+        or vllm_config.cache_config.block_size != 128
+        or parallel.tensor_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.use_sequence_parallel_moe
+        or finegrained_tp.oproj_tensor_parallel_size > 1
+    ):
+        raise ValueError(
+            "FlashMLA native cache requires Ascend A5, block_size=128 and TP=PCP=DCP=1 "
+            "without sequence parallelism or output-projection TP"
+        )
+    return True
+
+
+def make_swa_cache_spec(
+    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, flashmla_native=False
+):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
         # FP8 values followed by one BF16 scale per 32 values.
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
-        cache_dtype = "a5_mxfp8_bf16_scale"
+        if flashmla_native:
+            head_size = MLA_HEAD_DIM + MLA_HEAD_DIM // 32
+            cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
+        else:
+            cache_dtype = "a5_mxfp8_bf16_scale"
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -63,7 +92,7 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, flashmla_native=False):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -71,6 +100,8 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
         head_size = head_size // 2 + (head_size // 16) * torch.bfloat16.itemsize
         dtype = torch.uint8
         scale_dtype = torch.bfloat16
+        if flashmla_native:
+            head_size = MLA_HEAD_DIM // 2 + MLA_HEAD_DIM // 16
     else:
         dtype = torch.bfloat16
         scale_dtype = torch.int8
@@ -82,6 +113,9 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
         scale_dtype=scale_dtype,
+        **declared_kwarg(
+            AscendMLAAttentionSpec, "cache_dtype_str", "dsv41_flashmla_long_fp4_e4m3" if flashmla_native else None
+        ),
     )
 
 

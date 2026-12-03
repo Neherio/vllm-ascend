@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -74,17 +74,22 @@ def dsa_v41_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    projected: torch.Tensor | None = None,
 ) -> None:
     """Execute V4.1 attention behind an explicit graph side-effect boundary."""
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
-    attn.v41_impl.forward(attn, None, hidden_states, output)
+    if projected is None:
+        attn.v41_impl.forward(attn, None, hidden_states, output)
+    else:
+        attn.v41_impl.forward(attn, None, hidden_states, output, projected=projected)
 
 
 def dsa_v41_forward_fake(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    projected: torch.Tensor | None = None,
 ) -> None:
     return None
 
@@ -228,6 +233,9 @@ class AscendDSAV41Metadata(AttentionMetadata):
     is_prefilling: torch.Tensor | None = None
     causal: bool | torch.Tensor = True
     ori_sparse_indices: torch.Tensor | None = None
+    flashmla_decode_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    flashmla_write_slots: torch.Tensor | None = None
+    flashmla_long_topk: int = 0
     ori_topk_length: torch.Tensor | None = None
     ori_mask_mode: int = 4
     ori_win_left: int = 0
@@ -406,6 +414,14 @@ class AscendDSAV41Impl:
         if not value.shape[0]:
             return
         cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        if cache.shape[-1] == 528 and cache.dtype == torch.uint8:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import write
+
+            slots = metadata.flashmla_write_slots
+            if slots is None:
+                slots = metadata.flat_slot_mapping
+            write(cache, slots[: value.shape[0]], value)
+            return
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             backend.write_attention_cache(
@@ -442,10 +458,40 @@ class AscendDSAV41Impl:
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
+    @staticmethod
+    def _is_native_flashmla_draft(attn, swa):
+        layer = attn.dsa_attn.swa_cache_layer
+        return (
+            getattr(layer, "is_flashmla_native_draft", False)
+            and getattr(layer.kv_cache, "dtype", None) == torch.uint8
+            and layer.kv_cache.shape[-1] == 528
+            and not swa.causal
+        )
+
+    @staticmethod
+    def _uses_flashmla_fusion(attn, swa):
+        if not hasattr(attn.rotary_emb, "flashmla_fused_table"):
+            return False
+        cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        if (
+            (attn.n_local_heads, attn.head_dim, attn.n_local_groups) != (64, 512, 8)
+            or cache.shape[-1] != 528
+            or cache.dtype != torch.uint8
+            or swa.global_metadata is not None
+            or oproj_tp_enable()
+            or getattr(attn.dsa_attn.dsa_attn.impl, "enable_pcp_o_proj_weight_sharding", False)
+            or not attn.dsa_attn.dsa_attn.impl.support_fp8_attention
+            or not hasattr(attn.wo_a, "weight_scale")
+        ):
+            return False
+        from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import idle_dp_step
+
+        return not idle_dp_step()
+
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
-    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata):
+    def _preprocess(self, attn, hidden_states, local_metadata, global_metadata, *, projected=None):
         """Prepare rank-local queries and replicated caches.
 
         All projections use the same local hidden states and RoPE. Global
@@ -458,7 +504,7 @@ class AscendDSAV41Impl:
             else (None, None)
         )
         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa, projected=projected)
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
@@ -476,7 +522,8 @@ class AscendDSAV41Impl:
             self._write_swa_cache(attn, local_metadata.swa, kv)
         prepared_indexer = None
         if q is not None:
-            self._apply_rotary(attn, q, cos, sin)
+            if not self._uses_flashmla_fusion(attn, local_metadata.swa):
+                self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
@@ -562,7 +609,7 @@ class AscendDSAV41Impl:
         projector._forward_o_proj(padded, projected)
         return projected
 
-    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata, *, projected=None):
         """Overlap Q Vector work with KV Cube work, then reverse their roles.
 
         Reuse V1's stream and projection wrappers. V4.1 keeps floating-point
@@ -574,31 +621,39 @@ class AscendDSAV41Impl:
         aux_stream = dsv4_dsa_overlap_stream()
         v1_impl = attn.dsa_attn.dsa_attn.impl
         wq_a, wkv, wq_b = v1_impl.cv_wq_a, v1_impl.cv_wkv, v1_impl.cv_wq_b
-        # ModelSlim wraps different quantization schemes in the same adapter.
-        q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
-        kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
-        share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
-        # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
-        q_quant, q_scale = wq_a.quantize(hidden_states)
-        kv_quant_done = None
-        if share_quant:
-            kv_quant, kv_scale = q_quant, q_scale
-        else:
-            q_quant_done = main_stream.record_event()
-            with npu_stream_switch(aux_stream):
-                aux_stream.wait_event(q_quant_done)
-                kv_quant, kv_scale = wkv.quantize(hidden_states)
-                kv_quant_done = aux_stream.record_event()
-        q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+        if hasattr(attn, "front_qkv_nt"):
+            if projected is None:
+                from vllm_ascend.models.deepseek_v41.front_qkv_handoff import project_bf16_qkv
 
-        # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
-        part2_start = main_stream.record_event()
-        if kv_quant_done is not None:
-            main_stream.wait_event(kv_quant_done)
-        with npu_stream_switch(aux_stream):
-            aux_stream.wait_event(part2_start)
-            kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
-            kv_matmul_done = aux_stream.record_event()
+                projected = project_bf16_qkv(hidden_states, attn.front_qkv_nt, attn.front_qkv_sf)
+            q_a, kv = projected[: hidden_states.shape[0]].split((attn.q_lora_rank, attn.head_dim), dim=-1)
+            kv_matmul_done = None
+        else:
+            # ModelSlim wraps different quantization schemes in the same adapter.
+            q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
+            kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
+            share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
+            # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
+            q_quant, q_scale = wq_a.quantize(hidden_states)
+            kv_quant_done = None
+            if share_quant:
+                kv_quant, kv_scale = q_quant, q_scale
+            else:
+                q_quant_done = main_stream.record_event()
+                with npu_stream_switch(aux_stream):
+                    aux_stream.wait_event(q_quant_done)
+                    kv_quant, kv_scale = wkv.quantize(hidden_states)
+                    kv_quant_done = aux_stream.record_event()
+            q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+
+            # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
+            part2_start = main_stream.record_event()
+            if kv_quant_done is not None:
+                main_stream.wait_event(kv_quant_done)
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(part2_start)
+                kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+                kv_matmul_done = aux_stream.record_event()
         qr = attn.q_norm(q_a)
         q_b_quant, q_b_scale = wq_b.quantize(qr)
 
@@ -606,7 +661,8 @@ class AscendDSAV41Impl:
         # A5 prefill/mixed cache publication follows the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
         part3_start = main_stream.record_event()
-        main_stream.wait_event(kv_matmul_done)
+        if kv_matmul_done is not None:
+            main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
             kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
@@ -678,10 +734,16 @@ class AscendDSAV41Impl:
         )
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
+        long_cache = attn.long_kv_cache.kv_cache
+        if long_cache.shape[-1] == 288 and long_cache.dtype == torch.uint8:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_kv import write
+
+            write(long_cache, compressor_metadata.cache.flat_slot_mapping[:num_tokens], latent)
+            return
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             backend.write_attention_cache(
-                attn.long_kv_cache.kv_cache,
+                long_cache,
                 compressor_metadata.cache.flat_slot_mapping[:num_tokens],
                 latent.squeeze(1),
                 kind="cmp",
@@ -695,8 +757,6 @@ class AscendDSAV41Impl:
 
     @staticmethod
     def _mqa_decode_batch(swa):
-        from vllm.config import CUDAGraphMode
-
         return get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL or (
             swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
         )
@@ -709,6 +769,8 @@ class AscendDSAV41Impl:
         if not self.role.is_index_source:
             return shared.topk_indices[:num_tokens]
 
+        if hasattr(shared, "flashmla_long_indices"):
+            shared.flashmla_long_indices.clear()
         context = get_forward_context().no_compile_layers
         source_layer = context[self.index_k_source_prefix]
         source_cache = source_layer.kv_cache
@@ -794,10 +856,40 @@ class AscendDSAV41Impl:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[:num_tokens]
 
-    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
+    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None, fusion_rope=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
+        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        if swa_cache.shape[-1] == 528 and swa_cache.dtype == torch.uint8:
+            from vllm_ascend.models.deepseek_v41.flashmla_native.native_attention import forward
+
+            compressed_lengths = attn.shared_state.topk_lengths if self.role.has_long_context else None
+            full_decode = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+            long_index_scope = None
+            if self.role.has_long_context:
+                long_index_scope = (
+                    attn.shared_state.flashmla_long_indices,
+                    self.role.index_source_layer,
+                    self.long_kv_source_prefix,
+                )
+            return forward(
+                q,
+                swa_cache,
+                source_cache,
+                metadata,
+                compressed_indices,
+                compressed_lengths,
+                attn.attn_sink,
+                attn.softmax_scale,
+                attn.window_size,
+                full_decode=full_decode,
+                fusion_rope=fusion_rope,
+                long_index_scope=long_index_scope,
+                prefill_segments=getattr(attn.shared_state, "flashmla_prefill_segments", None),
+                force_sparse_decode=self._is_native_flashmla_draft(attn, metadata.swa),
+                refresh_long=self.role.is_kv_source,
+            )
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             compressed_lengths = None
@@ -879,7 +971,7 @@ class AscendDSAV41Impl:
         """V4.1 owns stable metadata buffers; no backend pointer patch is needed."""
         return None
 
-    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None):
+    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None, *, projected=None):
         # The custom-op caller provides a graph-stable output buffer.  Write
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
@@ -906,9 +998,12 @@ class AscendDSAV41Impl:
             return output
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
-        q, prepared_indexer = self._prepare_inputs_and_caches(
-            attn, hidden_states, metadata, forward_context.attn_metadata
-        )
+        if projected is None:
+            q, prepared_indexer = self._prepare_inputs_and_caches(
+                attn, hidden_states, metadata, forward_context.attn_metadata
+            )
+        else:
+            q, prepared_indexer = self._preprocess(attn, hidden_states, metadata, metadata, projected=projected)
         num_tokens = metadata.swa.num_actual_tokens
         if num_tokens:
             positions = metadata.positions[:num_tokens]
@@ -916,6 +1011,27 @@ class AscendDSAV41Impl:
             compressed_indices = self._select_sparse_indices(
                 attn, positions, metadata, prepared_indexer=prepared_indexer
             )
+            if self._uses_flashmla_fusion(attn, metadata.swa):
+                decode_wo = self._is_native_flashmla_draft(attn, metadata.swa) or self._mqa_decode_batch(metadata.swa)
+                rope = (positions, attn.rotary_emb.flashmla_fused_table, attn.n_local_groups, decode_wo)
+                quantized, act_scale, invalid = self._forward_attention(
+                    attn, q, metadata, compressed_indices, fusion_rope=rope
+                )
+                projector = attn.dsa_attn.dsa_attn.impl
+                projected = output[:num_tokens]
+                use_deepgemm = decode_wo and self.enable_deepgemm_wo_projection
+                if use_deepgemm:
+                    from vllm_ascend.attention.deepgemm_wo_projection import try_project_wo
+
+                    use_deepgemm = try_project_wo(projector, quantized, projected, packed_scale=act_scale)
+                if not use_deepgemm:
+                    projector._forward_o_proj(quantized, projected, act_scale=act_scale)
+                    if invalid is not None:
+                        projected.masked_fill_(invalid[:, None], 0)
+                if output.shape[0] > num_tokens:
+                    output[num_tokens:].zero_()
+                maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
+                return output
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
             AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
@@ -977,6 +1093,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
+        self._draft_only_native_swa = (
+            self._cache_kind == "swa"
+            and getattr(kv_cache_spec, "cache_dtype_str", None) == "dsv41_flashmla_swa_fp8_e8m0"
+            and bool(layer_names)
+            and all(
+                getattr(
+                    vllm_config.compilation_config.static_forward_context.get(name), "is_flashmla_native_draft", False
+                )
+                for name in layer_names
+            )
+        )
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
         self._producer_slots = None
@@ -1243,7 +1370,56 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             )
             AscendDSAV41IndexerMetadataBuilder._build_qli_metadata(self, common, req, **kwargs)
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
+        self._publish_flashmla_swa_rows(req, **kwargs)
         return req
+
+    def _publish_flashmla_swa_rows(self, req, **kwargs):
+        # The target builds write metadata for the draft context preinsert. Only
+        # the subsequent noncausal draft forward reads this group's SWA window.
+        if self._draft_only_native_swa and req.causal:
+            return
+        if (
+            (not req.causal or req.num_prefills == 0 or kwargs.get("full_graph_mode", False))
+            and req.ori_sparse_indices is not None
+            and req.flat_slot_mapping is not None
+            and req.positions is not None
+            and req.num_input_tokens > 0
+            and req.num_reqs > 0
+            and getattr(self.kv_cache_spec, "cache_dtype_str", None) == "dsv41_flashmla_swa_fp8_e8m0"
+        ):
+            from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_builder_indices import build_swa_rows
+
+            lengths = req.ori_topk_length
+            req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
+            inputs = (
+                req.block_table,
+                req.flat_slot_mapping,
+                req.query_start_loc,
+                req.positions,
+                req.ori_sparse_indices,
+                lengths,
+            )
+            key = (
+                "flashmla_decode_rows",
+                req.flashmla_long_topk,
+                req.storage_block_size,
+                req.num_input_tokens,
+                tuple(None if t is None else (t.data_ptr(), t.shape, t.stride()) for t in inputs),
+            )
+            prepared = self.common_v41_metadata.get(key)
+            if prepared is None:
+                if not hasattr(self, "_flashmla_row_buffers"):
+                    self._flashmla_row_buffers = {}
+                    self._flashmla_write_slots = torch.empty(
+                        self._max_tokens, dtype=torch.int32, device=req.positions.device
+                    )
+                write_slots = self._flashmla_write_slots[: req.num_input_tokens]
+                rows = build_swa_rows(
+                    req, self._flashmla_row_buffers, self._max_tokens, req.flashmla_long_topk, write_slots=write_slots
+                )
+                prepared = (rows, write_slots)
+                self.common_v41_metadata[key] = prepared
+            req.flashmla_decode_rows, req.flashmla_write_slots = prepared
 
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
@@ -1629,6 +1805,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         max_ori_seq_len: int,
         **kwargs,
     ) -> None:
+        if getattr(self.kv_cache_spec, "cache_dtype_str", None) in (
+            "dsv41_flashmla_swa_fp8_e8m0",
+            "dsv41_flashmla_long_fp4_e4m3",
+        ):
+            return
         text_config = self.vllm_config.model_config.hf_text_config
         n_local_heads = int(
             kwargs.get(
@@ -1819,6 +2000,7 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             self._build_attention_query(common, req, **kwargs)
         if update_cache:
             self._build_swa_cache(common, req, **kwargs)
+        self._publish_flashmla_swa_rows(req, **kwargs)
         return req
 
     def _build_swa_cache(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
