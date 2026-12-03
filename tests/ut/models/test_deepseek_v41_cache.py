@@ -392,6 +392,52 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     torch.testing.assert_close(backing, expected)
 
 
+def test_flashmla_c2_index_uses_compact_pages_with_contiguous_ring(config, runtime, monkeypatch):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import _reconstruct_shared_pages
+
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
+    config.head_dim = 512
+    config.index_head_dim = 128
+    runtime.cache_config.block_size = 128
+    specs = collect_specs(runtime)
+    for name, spec in list(specs.items()):
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            specs[name] = make_swa_cache_spec(
+                block_size=128,
+                window_size=128,
+                head_size=512,
+                dtype=torch.bfloat16,
+                cache_dtype="auto",
+                flashmla_native=True,
+            )
+        elif name.endswith(".long_kv_cache"):
+            specs[name] = make_mla_cache_spec(
+                block_size=128,
+                head_size=512,
+                compress_ratio=spec.tokens_per_state,
+                flashmla_native=True,
+            )
+        elif name.endswith(".indexer.k_cache"):
+            specs[name] = make_index_cache_spec(block_size=128, head_size=128, compress_ratio=spec.tokens_per_state)
+    specs["model.layers.20.self_attn.indexer.k_cache_folded"] = make_folded_index_cache_spec(block_size=128)
+    specs_by_group = group_cache_specs(specs)
+    assert group_cache_specs({k: v for g in specs_by_group for k, v in g.kv_cache_specs.items()}) == specs_by_group
+    groups = make_cache_groups(specs_by_group)
+    plan = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=8)
+    raw, views = allocate_cache_views(plan)
+    assert raw[0].numel() == 8 * get_deepseek_v41_pool_bytes_per_block(groups)
+    pages = _reconstruct_shared_pages(plan, views)
+    for layer in (2, 8, 14):
+        prefix = f"model.layers.{layer}.self_attn"
+        name = prefix + ".indexer.k_cache"
+        key, scale = views[name]
+        assert key.stride(0) == scale.stride(0) == 4352
+        assert scale.data_ptr() - key.data_ptr() == 4096
+        ring = views[prefix + ".compressor.state_cache"]
+        assert ring.is_contiguous() and ring.stride(0) * ring.element_size() == 131072
+        assert [p.placements for p in pages if p.block_stride == 4352 and (name, 0) in p.placements] == [((name, 0),)]
+
+
 def test_production_layout_matches_design(config, runtime):
     runtime.cache_config.block_size = 128
     specs = build_v41_cache_specs(SimpleNamespace(**(vars(config) | {"head_dim": 512, "index_head_dim": 128})), runtime)

@@ -219,11 +219,32 @@ def get_layer_tuples(specs):
     return page_sizes, layer_tuples
 
 
+def _compact_c2_index_page_sizes(specs, page_sizes, slots, *, grouped=False):
+    """Identify native C2 pages sharing a 128 KiB slot with a contiguous state ring."""
+    compact = {}
+    for size, names in zip(page_sizes, slots):
+        if size != 128 * 1024:
+            continue
+        for name in names:
+            if not name.endswith(".indexer.k_cache"):
+                continue
+            long_name = name.removesuffix(".indexer.k_cache") + ".long_kv_cache"
+            kv = specs[long_name]
+            idx = specs[name]
+            if grouped and idx.page_size_bytes != idx.unpadded_page_size_bytes:
+                # A stage-local repacking can pair different scheduler slots.
+                continue
+            if idx.tokens_per_state == 2 and getattr(kv, "cache_dtype_str", None) == "dsv41_flashmla_long_fp4_e4m3":
+                compact[name] = idx.unpadded_page_size_bytes
+    return compact
+
+
 def group_cache_specs(specs):
     """Merge full-context resources and pad layer tuples without mutating inputs."""
     if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
         return [UniformTypeKVCacheSpecs.from_specs({name: spec}) for name, spec in specs.items()]
     page_sizes, layer_tuples = get_layer_tuples(specs)
+    compact = _compact_c2_index_page_sizes(specs, page_sizes, layer_tuples)
     padded = {}
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
         kv_name, index_name, *rest = layer_tuple
@@ -232,9 +253,12 @@ def group_cache_specs(specs):
         aliases = rest[1:] if has_folded else rest
         kv_bytes = specs[kv_name].unpadded_page_size_bytes
         index_bytes = specs[index_name].unpadded_page_size_bytes
-        padded[kv_name] = replace(specs[kv_name], page_size_padded=kv_bytes)
+        padded[kv_name] = replace(
+            specs[kv_name], page_size_padded=page_size - index_bytes if index_name in compact else kv_bytes
+        )
         padded[index_name] = replace(
-            specs[index_name], page_size_padded=index_bytes if has_folded else page_size - kv_bytes
+            specs[index_name],
+            page_size_padded=index_bytes if has_folded or index_name in compact else page_size - kv_bytes,
         )
         if has_folded:
             padded[folded_name] = replace(specs[folded_name], page_size_padded=page_size - kv_bytes - index_bytes)
@@ -317,8 +341,10 @@ def _get_worker_layer_tuples(groups):
 
 
 def get_deepseek_v41_pool_bytes_per_block(groups):
-    page_sizes, _ = _get_worker_layer_tuples(groups)
-    return sum(page_sizes)
+    sizes, slots = _get_worker_layer_tuples(groups)
+    return sum(sizes) + sum(
+        _compact_c2_index_page_sizes(_specs_from_groups(groups), sizes, slots, grouped=True).values()
+    )
 
 
 def get_deepseek_v41_kv_cache_config(
@@ -329,7 +355,10 @@ def get_deepseek_v41_kv_cache_config(
     """Place stage-local resource pages within one shared backing pool."""
     specs = _specs_from_groups(groups)
     page_sizes, layer_tuples = _get_worker_layer_tuples(groups)
-    backing_size = num_blocks * sum(page_sizes)
+    compact = _compact_c2_index_page_sizes(specs, page_sizes, layer_tuples, grouped=True)
+    # A separate run of compact index pages preserves the compressor ring stride.
+    compact_offset = num_blocks * sum(page_sizes)
+    backing_size = compact_offset + num_blocks * sum(compact.values())
     tensors: list[KVCacheTensor] = []
     slot_offset = 0
     for page_size, layer_names in zip(page_sizes, layer_tuples):
@@ -339,13 +368,20 @@ def get_deepseek_v41_kv_cache_config(
         for name in layer_names:
             spec = specs[name]
             is_mla = isinstance(spec, AscendMLAAttentionSpec)
+            if name in compact:
+                stride = compact[name]
+                offset = compact_offset
+                compact_offset += num_blocks * stride
+            else:
+                stride = page_size
+                offset = slot_offset + (component_offset if is_mla else 0)
             tensors.append(
                 KVCacheTensor(
                     size=backing_size,
                     layers=[name],
-                    offset=slot_offset + (component_offset if is_mla else 0),
-                    layer_stride=num_blocks * page_size,
-                    block_stride=page_size,
+                    offset=offset,
+                    layer_stride=num_blocks * stride,
+                    block_stride=stride,
                 )
             )
             if is_mla:
