@@ -118,6 +118,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
         return model
 
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        if (
+            self.draft_logits is None
+            and get_current_hardware_profile().dspark_greedy_argmax_block_size is not None
+            and self.acceptance_estimator is None
+            and self.draft_watermarker is None
+            and not hasattr(self.model, "apply_output_logit_transform")
+        ):
+            # Let the upstream Markov loop pass its bias to the greedy reduction.
+            self._fuse_markov_bias = True
+
     def _sample_logits(
         self,
         logits: torch.Tensor,
@@ -135,7 +147,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             or logits.dtype not in (torch.bfloat16, torch.float32)
             or logits.shape[1] < block
             or logits.stride(1) != 1
+            or (
+                bias is not None
+                and (
+                    self.acceptance_estimator is not None
+                    or bias.shape != logits.shape
+                    or bias.dtype != logits.dtype
+                    or bias.stride(-1) != 1
+                )
+            )
         ):
+            if self.draft_logits is None and bias is not None:
+                logits, bias = logits + bias, None
             return super()._sample_logits(logits, idx_map, sample_pos, step, bias)
 
         from vllm.triton_utils import triton
@@ -149,7 +172,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             splits = triton.cdiv(vocab, block)
             values = logits.new_empty((rows, splits), dtype=torch.float32)
             indices = logits.new_empty((rows, splits), dtype=torch.int32)
-            _argmax_partial[(rows, splits)](logits, values, indices, vocab, logits.stride(0), splits, block)
+            if bias is None:
+                _argmax_partial[(rows, splits)](logits, values, indices, vocab, logits.stride(0), splits, block)
+            else:
+                from vllm_ascend.worker.v2.spec_decode.dspark.greedy import _argmax_markov_partial
+
+                _argmax_markov_partial[(rows, splits)](
+                    logits, bias, values, indices, vocab, logits.stride(0), bias.stride(0), splits, block, num_warps=4
+                )
             _argmax_finish[(rows,)](values, indices, ids, splits, triton.next_power_of_2(splits))
         return self.model.map_draft_to_target(ids)
 
