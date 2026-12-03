@@ -909,9 +909,11 @@ class AscendDSAV41Impl:
         if swa_cache.shape[-1] == 528 and swa_cache.dtype == torch.uint8:
             from vllm_ascend.models.deepseek_v41.flashmla_native.native_attention import forward
 
-            compressed_lengths = attn.shared_state.flashmla_index_lengths
-            if compressed_lengths is None and self.role.has_long_context:
-                compressed_lengths = attn.shared_state.topk_lengths
+            compressed_lengths = None
+            if self.role.has_long_context:
+                compressed_lengths = attn.shared_state.flashmla_index_lengths
+                if compressed_lengths is None:
+                    compressed_lengths = attn.shared_state.topk_lengths
             full_decode = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
             long_index_scope = None
             if self.role.has_long_context:
