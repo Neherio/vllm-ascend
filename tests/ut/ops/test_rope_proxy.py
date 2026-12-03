@@ -158,6 +158,31 @@ class TestEquivalenceWithGatherSemantics:
                 )
 
 
+@pytest.mark.parametrize("draft_index", [None, 1, 3])
+def test_cached_rope_selects_rows_in_place(monkeypatch, draft_index):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    table = torch.arange(32, dtype=torch.float32).view(8, 1, 1, 4)
+    state.full_rope_cache["base"] = (table, -table)
+    state.registry_summary["base"] = {"default"}
+    state.layer_info["swa"] = ("base", ["default"])
+    shape = (6, 1, 1, 4) if draft_index is None else (3, 6, 1, 1, 4)
+    buffers = tuple(torch.full(shape, -99.0) for _ in range(2))
+    registry = state.runtime_buffer if draft_index is None else state.spec_runtime_buffer
+    registry["base"] = {"default": buffers}
+    positions = torch.tensor([7, 1, 0, 1, 7, 1], dtype=torch.int32)[::2]
+
+    cos, sin = get_cos_and_sin_dsa(positions, use_cache=True, draft_index=draft_index)
+
+    for proxy, source, buffer in zip((cos, sin), (table, -table), buffers, strict=True):
+        output = buffer if draft_index is None else buffer[draft_index - 1]
+        assert proxy["swa"].data_ptr() == output.data_ptr()
+        torch.testing.assert_close(proxy["swa"], source[positions.long()], rtol=0, atol=0)
+        assert (output[positions.numel() :] == -99).all()
+        if draft_index is not None:
+            assert (buffer[(draft_index + 1) % 3] == -99).all()
+
+
 def test_get_cos_and_sin_filters_configs_by_layer():
     old_state = (
         _ROPE_STATE.full_rope_cache,
