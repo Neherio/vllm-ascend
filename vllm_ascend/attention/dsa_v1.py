@@ -587,6 +587,7 @@ def build_dspark_swa_indices(
     buffer: torch.Tensor | None = None,
     *,
     use_logical_indices: bool = False,
+    logical_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     num_query_per_req: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build DSpark non-causal visible slot ids for a paged SWA cache.
@@ -595,7 +596,8 @@ def build_dspark_swa_indices(
     whole current draft block. Invalid/padded rows get lens=0 and -1 slots.
     ``use_logical_indices`` returns positions within each sequence for
     SparseFlashMLA, which applies its own block-table lookup. The default
-    preserves physical slots for existing DSA callers.
+    preserves physical slots for existing DSA callers. The V4.1 graph builder
+    supplies ``logical_out`` to write logical positions and lengths at capture-stable addresses.
 
     When ``buffer`` is given, the per-token slots are copied into its leading
     rows and the returned tensor is a slice view of ``buffer``. This keeps the
@@ -628,7 +630,11 @@ def build_dspark_swa_indices(
             num_decode_tokens,
             index_width,
             window_size,
+            out=logical_out,
         )
+
+    if logical_out is not None:
+        indices_output = logical_out[0]
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
     prefix_lens = seq_lens - query_lens
@@ -689,6 +695,10 @@ def build_dspark_swa_indices(
         buffer[:num_rows].copy_(per_token_slots)
         per_token_slots = buffer[:num_rows]
 
+    if logical_out is not None:
+        lengths = logical_out[1].view_as(per_token_lens)
+        lengths.copy_(per_token_lens)
+        per_token_lens = lengths
     return per_token_slots, per_token_lens
 
 

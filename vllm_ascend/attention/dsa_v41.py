@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
+    _aligned_dspark_index_width,
     build_dspark_swa_indices,
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
@@ -1724,6 +1725,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 ).view(req.num_reqs, blocks_per_req)
         noncausal = not bool(getattr(common, "causal", True))
         if noncausal and req.ori_sparse_indices is None:
+            # Draft graphs capture these addresses. Write each step's indices
+            # and lengths directly into their backing buffers.
+            if self._dspark_swa_indices is None:
+                width = _aligned_dspark_index_width(window_size, self._dspark_num_query_per_req)
+                self._dspark_swa_indices = req.seq_lens.new_empty((self._max_tokens, 1, width), dtype=torch.int32)
+                self._dspark_swa_lengths = req.seq_lens.new_empty((self._max_tokens, 1), dtype=torch.int32)
+            assert self._dspark_swa_lengths is not None
             req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
                 common.block_table_tensor[: req.num_reqs],
                 self.vllm_config.speculative_config.num_speculative_tokens,
@@ -1733,24 +1741,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 req.seq_lens,
                 req.num_actual_tokens,
                 use_logical_indices=True,
+                logical_out=(
+                    self._dspark_swa_indices[: req.num_actual_tokens],
+                    self._dspark_swa_lengths[: req.num_actual_tokens],
+                ),
                 num_query_per_req=self._dspark_num_query_per_req,
             )
-            # Full draft graphs retain these addresses from capture. Rebuild
-            # the values in persistent buffers rather than returning temporary
-            # tensors whose capture-time contents never advance with decoding.
-            if self._dspark_swa_indices is None:
-                self._dspark_swa_indices = req.ori_sparse_indices.new_empty(
-                    (self._max_tokens, *req.ori_sparse_indices.shape[1:])
-                )
-                self._dspark_swa_lengths = req.ori_topk_length.new_empty(
-                    (self._max_tokens, *req.ori_topk_length.shape[1:])
-                )
-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
-            assert self._dspark_swa_lengths is not None
-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
-            indices_view.copy_(req.ori_sparse_indices)
-            lengths_view.copy_(req.ori_topk_length)
-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
         replay_start = getattr(common, "replay_start", None)
         replay_visible_lens = None
         if replay_start is not None and req.cache_kind == "swa":

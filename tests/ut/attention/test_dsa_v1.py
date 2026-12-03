@@ -199,6 +199,29 @@ def test_build_dspark_swa_indices_preserves_graph_padding(output_arg, query_star
         assert torch.all(output[num_decode_tokens:] == 99)
 
 
+def test_dspark_logical_outputs_reuse_graph_storage_after_batch_shrinks():
+    indices = torch.empty((4, 1, 128), dtype=torch.int32)
+    lengths = torch.empty((4, 1), dtype=torch.int32)
+    table = torch.tensor([[3, 5], [7, 8]], dtype=torch.int32)
+    for ends, expected in [([0, 2, 4], [4, 4, 3, 3]), ([0, 1, 1], [3, 0, 0, 0])]:
+        result, visible = build_dspark_swa_indices(
+            table,
+            1,
+            2,
+            4,
+            torch.tensor(ends, dtype=torch.int32),
+            torch.tensor([6, 3], dtype=torch.int32),
+            num_decode_tokens=4,
+            use_logical_indices=True,
+            logical_out=(indices, lengths),
+        )
+        assert result.data_ptr() == indices.data_ptr()
+        assert visible.data_ptr() == lengths.data_ptr()
+        assert visible.tolist() == expected
+        assert torch.all(result[ends[-1] :] == -1)
+        torch.testing.assert_close(result[0, 0, : expected[0]], torch.arange(6 - expected[0], 6, dtype=torch.int32))
+
+
 def _mock_dsa_kv_plan(**method_returns) -> MagicMock:
     plan = MagicMock()
     plan.layout_kv = "PA_ND"

@@ -50,18 +50,25 @@ def build_dspark_swa_indices_triton(
     num_tokens: int,
     index_width: int,
     window_size: int,
+    *,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build request-local DSpark SWA indices with one kernel launch."""
-    indices = torch.empty(
-        (num_tokens, 1, index_width),
-        dtype=torch.int32,
-        device=query_start_loc.device,
-    )
-    lengths = torch.empty(
-        (num_tokens, 1),
-        dtype=torch.int32,
-        device=query_start_loc.device,
-    )
+    shapes = ((num_tokens, 1, index_width), (num_tokens, 1))
+    if out is None:
+        indices, lengths = (torch.empty(shape, dtype=torch.int32, device=query_start_loc.device) for shape in shapes)
+    else:
+        indices, lengths = out
+        for tensor, shape in zip(out, shapes):
+            if (
+                tensor.shape != shape
+                or tensor.device != query_start_loc.device
+                or tensor.dtype != torch.int32
+                or not tensor.is_contiguous()
+            ):
+                raise ValueError(
+                    f"DSpark SWA output must be contiguous int32 on {query_start_loc.device}, shape {shape}"
+                )
     if num_tokens == 0:
         return indices, lengths
 
