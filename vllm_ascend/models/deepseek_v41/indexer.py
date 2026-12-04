@@ -171,7 +171,33 @@ class DeepseekV41Indexer(nn.Module):
         """Publish source-owned index K before latent is RoPE'd as long KV."""
         if not self.owns_k or latent.shape[0] == 0:
             return
-        key = self.k_norm(self.wk(latent)).view(-1, 1, self.width)
+        projected = self.wk(latent)
+        if (
+            dense_query is not None
+            and self.packed_cache_ops is not None
+            and self.rope_width == 64
+            and (self.k_cache_folded is None or self.defer_folded_index_cache)
+            and not getattr(self.k_norm, "bias_loaded", False)
+        ):
+            from vllm import envs
+
+            from vllm_ascend.ops.triton.dense_index_keys import try_write_dense_index_keys
+
+            if not envs.VLLM_BATCH_INVARIANT:
+                prepared = try_write_dense_index_keys(
+                    projected,
+                    self.k_norm.weight,
+                    self.k_norm.variance_epsilon,
+                    cos,
+                    sin,
+                    slots,
+                    self.k_cache.kv_cache,
+                    dense_query,
+                    self.k_cache_blocked.kv_cache if self.k_cache_blocked is not None else None,
+                )
+                if prepared is not None:
+                    return prepared
+        key = self.k_norm(projected).view(-1, 1, self.width)
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
