@@ -1777,6 +1777,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             and not self.engram_dp_shared_memory
             and get_engram_dp_size() > 1
         )
+        # An idle DP rank can still execute a compiled gate on padded hidden
+        # rows. Publish neutral packed rows and a blocked mask for that carrier.
+        if direct_packed and not participates:
+            output_buffers, mask_output_buffer = self._get_engram_input_buffers()
         hashes = None
         hashes_layer_first = False
         mask = torch.empty(0, dtype=torch.bool, device=device)
