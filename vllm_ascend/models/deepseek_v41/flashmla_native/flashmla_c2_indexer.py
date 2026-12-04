@@ -182,7 +182,9 @@ def _mqa_rows_by_request(
             for tile in range((page_count + PageBlock - 1) // PageBlock):
                 col = tile * PageBlock + columns
                 page = tl.load(request_pages + owner * PageStride + col, col < page_count, 0)
-                mask = (active & (bound > 0))[:, None] & (col < page_count)[None, :]
+                # Page IDs belong to the request. Zero-visible rows still have a zero
+                # score bound and a distinct owner, so copying their table is harmless.
+                mask = active[:, None] & (col < page_count)[None, :]
                 tl.store(row_pages + row[:, None] * Pages + col[None, :], page[None, :], mask)
 
 
