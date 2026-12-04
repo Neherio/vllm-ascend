@@ -316,3 +316,59 @@ def test_empty_projected_and_ring_writes(empty):
     assert actual.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out.cpu(), torch.zeros(tokens, 128, dtype=torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(ring.cpu(), torch.ones(2, STATE_RING_ROWS, 256), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_four_query_decode_clears_stale_rows_in_replayed_graph():
+    requests, rows, width = 64, 256, 512
+    projections = torch.randn((rows, 2 * width), dtype=torch.float32, device="npu")
+    kv, scores = projections[:, width:], projections[:, :width]
+    state = torch.randn((requests + 1, STATE_RING_ROWS, 2 * width), device="npu")
+    reference_state = state.clone()
+    out = torch.empty((rows, width), dtype=torch.bfloat16, device="npu")
+    reference = torch.empty_like(out)
+    owners = torch.arange(requests, dtype=torch.int32)
+    metadata = torch.stack((owners + 27, torch.full_like(owners, 4), owners * 4, owners * 4, owners + 1))
+    controls = metadata.npu()
+
+    def run(ring, output, max_query_len):
+        return compressor_from_projected(
+            kv,
+            scores,
+            ring,
+            controls,
+            output,
+            max_query_len=max_query_len,
+            num_cores=32,
+            prev_rows=None,
+            prev_row_indices=None,
+        )
+
+    run(state, out, 4)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run(state, out, 4)
+    state.copy_(reference_state)
+    for step in range(4):
+        if step == 1:
+            lengths = owners % 5
+            metadata[3] = lengths.cumsum(0) - lengths
+            metadata[1] = (lengths - (owners % 7 == 0).int()).clamp_min(0)
+            metadata[4, ::9] = 0
+            metadata[4, 1::11] = requests + 1
+        elif step == 2:
+            metadata[1].zero_()
+        elif step == 3:
+            metadata[1].fill_(4)
+            metadata[3] = owners * 4
+            metadata[4] = owners + 1
+        metadata[0].add_(1)
+        controls.copy_(metadata)
+        projections.normal_()
+        out.fill_(31)
+        reference.fill_(-17)
+        graph.replay()
+        # A bound of five invokes the generic path for the same four input rows.
+        run(reference_state, reference, 5)
+        assert torch.equal(out, reference)
+        assert torch.equal(state, reference_state)

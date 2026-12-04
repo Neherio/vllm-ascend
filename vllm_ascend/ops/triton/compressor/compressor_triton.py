@@ -369,6 +369,45 @@ def _pool_kernel(
 # ============================================================================
 
 
+@triton.jit
+def _clear_incomplete_decode_rows(
+    out_ptr, meta_ptr, block_table_ptr, num_batch, num_cache_blocks, HEAD_DIM: tl.constexpr, OUTPUT_ROWS: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs_h = tl.arange(0, HEAD_DIM)
+    # A physical query row belongs to exactly one live segment. Graph padding,
+    # null pages and incomplete pairs must overwrite the persistent BF16 row.
+    lanes = tl.arange(0, 4)
+    for tile in range(pid, tl.cdiv(OUTPUT_ROWS, 4), tl.num_programs(0)):
+        row = tile * 4 + lanes
+        owner = tl.minimum(tile, num_batch - 1)
+        base = tl.load(meta_ptr + 3 * num_batch + owner)
+        used = tl.load(meta_ptr + num_batch + owner)
+        if (base == tile * 4) & (used == 4):
+            first = tl.load(meta_ptr + owner)
+            page = tl.load(block_table_ptr + owner)
+            keep = (((first + lanes) % 2 == 1) & (page > 0) & (page < num_cache_blocks)).to(tl.int32)
+        else:
+            keep = tl.full((4,), 0, tl.int32)
+            for rb in range(tl.cdiv(num_batch, 32)):
+                reqs = rb * 32 + tl.arange(0, 32)
+                present = reqs < num_batch
+                starts = tl.load(meta_ptr + 3 * num_batch + reqs, present, 0)
+                lens = tl.load(meta_ptr + num_batch + reqs, present, 0)
+                firsts = tl.load(meta_ptr + reqs, present, 0)
+                pages = tl.load(block_table_ptr + reqs, present, 0)
+                off = row[:, None] - starts[None, :]
+                live = (off >= 0) & (off < lens[None, :])
+                complete = (off + firsts[None, :]) % 2 == 1
+                valid_page = (pages > 0) & (pages < num_cache_blocks)
+                keep = keep | tl.max((live & complete & valid_page[None, :]).to(tl.int32), 1)
+        tl.store(
+            out_ptr + row[:, None] * HEAD_DIM + offs_h[None, :],
+            tl.full((4, HEAD_DIM), 0, tl.bfloat16),
+            mask=((row < OUTPUT_ROWS) & (keep == 0))[:, None],
+        )
+
+
 @triton.jit(do_not_specialize=["total_write_slots", "write_slots_per_batch", "num_batch", "num_cache_blocks"])
 def _cache_update_kernel(
     kv_ptr,
@@ -382,12 +421,19 @@ def _cache_update_kernel(
     num_cache_blocks,
     CACHE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    out_ptr=None,
+    OUTPUT_ROWS: tl.constexpr = 0,
     PROTECT_NULL: tl.constexpr = False,
     KV_STRIDE: tl.constexpr = 0,
     SCORE_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
+
+    if OUTPUT_ROWS:
+        _clear_incomplete_decode_rows(
+            out_ptr, meta_ptr, block_table_ptr, num_batch, num_cache_blocks, HEAD_DIM, OUTPUT_ROWS
+        )
     for task_id in range(pid, total_write_slots, tl.num_programs(0)):
         batch = task_id // write_slots_per_batch
         write_idx = task_id - batch * write_slots_per_batch
@@ -792,8 +838,12 @@ def compressor_from_projected(
         raise ValueError("Compressor tensors must share one device")
     if num_cores <= 0 or not 0 <= max_query_len <= tokens:
         raise ValueError("Invalid compressor launch bounds")
-    out.zero_()
     batches = metadata.shape[1]
+    # The common BS64 four-query graph saves a separate clear. Replayed
+    # batches may still contain shorter segments, padding or inactive pages.
+    merge_zero = prev_rows is None and max_query_len == 4 and batches == 64 and tokens == 256 and width == 512
+    if not merge_zero:
+        out.zero_()
     if tokens == 0 or batches == 0 or max_query_len == 0:
         return out
     if kv.device.type != "npu":
@@ -844,6 +894,8 @@ def compressor_from_projected(
         HEAD_DIM=width,
         KV_STRIDE=kv.stride(0),
         SCORE_STRIDE=scores.stride(0),
+        out_ptr=out if merge_zero else None,
+        OUTPUT_ROWS=tokens if merge_zero else 0,
         PROTECT_NULL=True,
     )
     return out
