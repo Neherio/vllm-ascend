@@ -18,8 +18,10 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    make_blocked_c2_index_spec,
     make_folded_index_cache_spec,
     make_index_cache_spec,
+    use_flashmla_native_cache,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
@@ -128,6 +130,15 @@ class DeepseekV41Indexer(nn.Module):
                     compress_ratio=compress_ratio,
                 ),
             )
+            self.k_cache_blocked = None
+            if compress_ratio == 2 and getattr(get_ascend_config(), "enable_deepgemm_c2_blocked_pages", False):
+                if not use_flashmla_native_cache(vllm_config):
+                    raise ValueError("Blocked C2 index pages require the V4.1 FlashMLA native cache on P and D")
+                self.k_cache_blocked = DeepseekV41CacheLayer(
+                    vllm_config,
+                    f"{prefix}.k_cache_blocked",
+                    make_blocked_c2_index_spec(vllm_config.cache_config.block_size),
+                )
             self.k_cache_folded = (
                 DeepseekV41CacheLayer(
                     vllm_config,
@@ -168,6 +179,10 @@ class DeepseekV41Indexer(nn.Module):
             folded = None
             if self.k_cache_folded is not None and not self.defer_folded_index_cache:
                 folded = self.k_cache_folded.kv_cache
+            if self.k_cache_blocked is not None:
+                return self.packed_cache_ops.write_index_cache(
+                    (k_cache, scale_cache), slots, key, dense_query=dense_query, blocked=self.k_cache_blocked.kv_cache
+                )
             if folded is None and dense_query is None:
                 return self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             return self.packed_cache_ops.write_index_cache(

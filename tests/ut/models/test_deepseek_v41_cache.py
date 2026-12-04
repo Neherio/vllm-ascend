@@ -56,6 +56,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     get_layer_tuples,
     group_cache_specs,
     is_deepseek_v41_cache,
+    make_blocked_c2_index_spec,
     make_cache_groups,
     make_folded_index_cache_spec,
     make_index_cache_spec,
@@ -392,7 +393,8 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     torch.testing.assert_close(backing, expected)
 
 
-def test_flashmla_c2_index_uses_compact_pages_with_contiguous_ring(config, runtime, monkeypatch):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_flashmla_c2_index_uses_compact_pages_with_contiguous_ring(config, runtime, monkeypatch, blocked):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import _reconstruct_shared_pages
 
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
@@ -420,10 +422,15 @@ def test_flashmla_c2_index_uses_compact_pages_with_contiguous_ring(config, runti
         elif name.endswith(".indexer.k_cache"):
             specs[name] = make_index_cache_spec(block_size=128, head_size=128, compress_ratio=spec.tokens_per_state)
     specs["model.layers.20.self_attn.indexer.k_cache_folded"] = make_folded_index_cache_spec(block_size=128)
+    original_groups = make_cache_groups(group_cache_specs(specs))
+    if blocked:
+        for layer in (2, 8, 14):
+            specs[f"model.layers.{layer}.self_attn.indexer.k_cache_blocked"] = make_blocked_c2_index_spec(128)
     specs_by_group = group_cache_specs(specs)
     assert group_cache_specs({k: v for g in specs_by_group for k, v in g.kv_cache_specs.items()}) == specs_by_group
     groups = make_cache_groups(specs_by_group)
     plan = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=8)
+    assert get_deepseek_v41_pool_bytes_per_block(groups) == get_deepseek_v41_pool_bytes_per_block(original_groups)
     raw, views = allocate_cache_views(plan)
     assert raw[0].numel() == 8 * get_deepseek_v41_pool_bytes_per_block(groups)
     pages = _reconstruct_shared_pages(plan, views)
@@ -431,11 +438,24 @@ def test_flashmla_c2_index_uses_compact_pages_with_contiguous_ring(config, runti
         prefix = f"model.layers.{layer}.self_attn"
         name = prefix + ".indexer.k_cache"
         key, scale = views[name]
-        assert key.stride(0) == scale.stride(0) == 4352
+        compact_name = name + "_blocked" if blocked else name
+        assert key.stride(0) == scale.stride(0) == (131072 if blocked else 4352)
         assert scale.data_ptr() - key.data_ptr() == 4096
         ring = views[prefix + ".compressor.state_cache"]
         assert ring.is_contiguous() and ring.stride(0) * ring.element_size() == 131072
-        assert [p.placements for p in pages if p.block_stride == 4352 and (name, 0) in p.placements] == [((name, 0),)]
+        assert [p.placements for p in pages if (compact_name, 0) in p.placements] == [((compact_name, 0),)]
+        assert next(p.block_stride for p in pages if (compact_name, 0) in p.placements) == 4352
+        if blocked:
+            long_kv = views[prefix + ".long_kv_cache"]
+            dense = views[compact_name]
+            assert dense.dtype == torch.uint8 and dense.shape == (8, 64, 1, 68)
+            assert dense.stride() == (4352, 68, 68, 1)
+            assert key.data_ptr() - long_kv.data_ptr() == 18432
+            assert any((name, 18432) in p.placements and p.block_stride == 131072 for p in pages)
+            dense[3].fill_(7)
+            key[3].fill_(11)
+            assert dense[3].eq(7).all() and key[3].eq(11).all()
+            assert not scale[3].any() and not long_kv[3].any()
 
 
 def test_production_layout_matches_design(config, runtime):

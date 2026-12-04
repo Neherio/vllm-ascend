@@ -143,6 +143,18 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
     )
 
 
+def make_blocked_c2_index_spec(block_size):
+    return AscendMLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=INDEX_HEAD_DIM // 2 + INDEX_HEAD_DIM // 32,
+        tokens_per_state=2,
+        dtype=torch.uint8,
+        model_version="deepseek_v41",
+        cache_dtype_str="dsv41_c2_mqa_blocked",
+    )
+
+
 def make_folded_index_cache_spec(*, block_size):
     """QSLI candidate-source view: eight K/scale rows per 544-byte row."""
     if block_size % INDEX_FOLD_ROWS:
@@ -201,20 +213,21 @@ def get_layer_tuples(specs):
         prefix = kv_name.rsplit(".", 1)[0]
         index_name = prefix + ".indexer.k_cache"
         folded_name = index_name + "_folded"
-        folded_spec = specs.get(folded_name)
+        blocked_name = index_name + "_blocked"
+        companions = [name for name in (folded_name, blocked_name) if name in specs]
         index_spec = specs[index_name]
         kv_spec = specs[kv_name]
         aliases = ([state[slot_idx]] if slot_idx < len(state) else []) + target_swa[slot_idx :: len(full)]
         kv_bytes = kv_spec.unpadded_page_size_bytes
         index_bytes = index_spec.unpadded_page_size_bytes
-        folded_bytes = folded_spec.unpadded_page_size_bytes if folded_spec is not None else 0
+        companion_bytes = sum(specs[name].unpadded_page_size_bytes for name in companions)
         if slot_idx < len(draft_swa):
             aliases.append(draft_swa[slot_idx])
         capacity = max(
-            kv_bytes + index_bytes + folded_bytes,
+            kv_bytes + index_bytes + companion_bytes,
             *(specs[name].unpadded_page_size_bytes for name in aliases),
         )
-        layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_spec is not None else ()), *aliases))
+        layer_tuples.append((kv_name, index_name, *companions, *aliases))
         page_sizes.append(capacity)
     return page_sizes, layer_tuples
 
@@ -231,11 +244,14 @@ def _compact_c2_index_page_sizes(specs, page_sizes, slots, *, grouped=False):
             long_name = name.removesuffix(".indexer.k_cache") + ".long_kv_cache"
             kv = specs[long_name]
             idx = specs[name]
-            if grouped and idx.page_size_bytes != idx.unpadded_page_size_bytes:
+            dense_name = name + "_blocked"
+            compact_name = dense_name if dense_name in specs else name
+            plane = specs[compact_name]
+            if grouped and plane.page_size_bytes != plane.unpadded_page_size_bytes:
                 # A stage-local repacking can pair different scheduler slots.
                 continue
             if idx.tokens_per_state == 2 and getattr(kv, "cache_dtype_str", None) == "dsv41_flashmla_long_fp4_e4m3":
-                compact[name] = idx.unpadded_page_size_bytes
+                compact[compact_name] = plane.unpadded_page_size_bytes
     return compact
 
 
@@ -249,17 +265,27 @@ def group_cache_specs(specs):
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
         kv_name, index_name, *rest = layer_tuple
         folded_name = index_name + "_folded"
+        blocked_name = index_name + "_blocked"
         has_folded = folded_name in rest
-        aliases = rest[1:] if has_folded else rest
+        has_blocked = blocked_name in rest
+        aliases = rest[1:] if has_folded or has_blocked else rest
         kv_bytes = specs[kv_name].unpadded_page_size_bytes
         index_bytes = specs[index_name].unpadded_page_size_bytes
-        padded[kv_name] = replace(
-            specs[kv_name], page_size_padded=page_size - index_bytes if index_name in compact else kv_bytes
-        )
-        padded[index_name] = replace(
-            specs[index_name],
-            page_size_padded=index_bytes if has_folded or index_name in compact else page_size - kv_bytes,
-        )
+        if has_blocked:
+            # The legacy split page fits behind long KV. The blocked page takes the
+            # compact tail formerly assigned to split K; the ring keeps its full stride.
+            blocked_bytes = specs[blocked_name].unpadded_page_size_bytes
+            padded[kv_name] = replace(specs[kv_name], page_size_padded=page_size - index_bytes - blocked_bytes)
+            padded[index_name] = replace(specs[index_name], page_size_padded=index_bytes)
+            padded[blocked_name] = replace(specs[blocked_name], page_size_padded=blocked_bytes)
+        else:
+            padded[kv_name] = replace(
+                specs[kv_name], page_size_padded=page_size - index_bytes if index_name in compact else kv_bytes
+            )
+            padded[index_name] = replace(
+                specs[index_name],
+                page_size_padded=index_bytes if has_folded or index_name in compact else page_size - kv_bytes,
+            )
         if has_folded:
             padded[folded_name] = replace(specs[folded_name], page_size_padded=page_size - kv_bytes - index_bytes)
         padded.update((name, replace(specs[name], page_size_padded=page_size)) for name in aliases)

@@ -127,6 +127,7 @@ def _write_mxfp4_indexer_cache_kernel(
     folded_page_stride,
     folded_group_stride,
     FoldRows: tl.constexpr,
+    BlockedC2: tl.constexpr,
     BLOCK_WIDTH: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     GROUP_COUNT: tl.constexpr,
@@ -202,7 +203,13 @@ def _write_mxfp4_indexer_cache_kernel(
     packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) << 4)
     data_base = page * DATA_PAGE_STRIDE + slot * DATA_ROW_STRIDE
     tl.store(data_cache_ptr + data_base + pair_offsets, packed, mask=valid)
-    if FoldRows:
+    if BlockedC2:
+        # Two 32-byte K stripes for 64 rows; E8M0 pairs are blocked in groups of 16 rows.
+        dst = folded_ptr + page * folded_page_stride
+        tl.store(dst + (pair_offsets // 32) * 64 * 32 + slot * 32 + pair_offsets % 32, packed, mask=valid)
+        scale_offset = (slot // 16) * 64 + (group_offsets // 2) * 32 + (slot % 16) * 2 + group_offsets % 2
+        tl.store(dst + 64 * 64 + scale_offset, exponents, mask=valid)
+    elif FoldRows:
         group = slot // FoldRows
         lane = slot % FoldRows
         group_base = folded_ptr + page * folded_page_stride + group * folded_group_stride
@@ -245,6 +252,7 @@ def write_mxfp4_indexer_cache(
     *,
     dense_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     folded: torch.Tensor | None = None,
+    blocked: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Quantize ``x[T,128]`` and write strided A5 cache planes in one launch."""
     if x.ndim != 2 or x.shape[1] != _INDEXER_WIDTH:
@@ -261,6 +269,18 @@ def write_mxfp4_indexer_cache(
         raise ValueError("A5 index cache data and scale planes must be uint8")
     if folded is not None:
         validate_folded_index_cache(folded, data_cache)
+    if blocked is not None:
+        if (
+            folded is not None
+            or data_cache.shape[1] != 64
+            or blocked.shape != (data_cache.shape[0], 64, 1, 68)
+            or blocked.dtype != torch.uint8
+            or blocked.device != data_cache.device
+            or blocked.stride()[1:] != (68, 68, 1)
+            or blocked.stride(0) < 4352
+        ):
+            raise ValueError("Expected one packed 64-row C2 index page per split page")
+    companion = blocked if blocked is not None else folded
     heads = 0
     query_sf = weights = dense_sf = bf16_weights = None
     if dense_query is not None:
@@ -285,7 +305,7 @@ def write_mxfp4_indexer_cache(
             slots.contiguous(),
             data_cache,
             scale_cache,
-            folded,
+            companion,
             query_sf,
             weights,
             dense_sf,
@@ -296,9 +316,10 @@ def write_mxfp4_indexer_cache(
             data_cache.stride(1),
             scale_cache.stride(0),
             scale_cache.stride(1),
-            folded.stride(0) if folded is not None else 0,
+            companion.stride(0) if companion is not None else 0,
             folded.stride(1) if folded is not None else 0,
             FoldRows=FOLDED_GROUP_ROWS if folded is not None else 0,
+            BlockedC2=blocked is not None,
             BLOCK_WIDTH=_INDEXER_WIDTH,
             GROUP_SIZE=_GROUP_SIZE,
             GROUP_COUNT=_GROUP_COUNT,

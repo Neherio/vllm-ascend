@@ -78,6 +78,7 @@ if TYPE_CHECKING:
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
+KV_LAYOUT_MISMATCH = b"KV cache layout mismatch: align enable_deepgemm_c2_blocked_pages on P and D"
 
 
 # A busy peer can otherwise keep a global executor worker forever when the
@@ -101,6 +102,7 @@ class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     ssm_sizes: tuple[int, int]
     block_strides: list[int]
     local_ip: str = ""
+    cache_layout: str = ""
 
 
 @dataclass(frozen=True)
@@ -415,7 +417,9 @@ class KVCacheSendingThread(threading.Thread):
 
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", encoded_data))
+                    requested_layout = msg[1] if len(msg) > 1 else ""
+                    reply = encoded_data if requested_layout == self.metadata.cache_layout else KV_LAYOUT_MISMATCH
+                    sock.send_multipart((identity, b"", reply))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                     request_id = msg[1]
@@ -486,6 +490,7 @@ class KVCacheRecvingThread(threading.Thread):
         kv_cache_config: KVCacheConfig,
         kv_caches: dict[str, Any],
         prefill_pp_layer_partition: str | None = None,
+        cache_layout: str = "",
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self.tp_rank = tp_rank
@@ -498,6 +503,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.ready_event = ready_event
 
         self.kv_caches = kv_caches
+        self.cache_layout = cache_layout
         self.kv_caches_base_addr: dict[str, dict[int, list[int]]] = SizedDict()
         self.kv_caches_base_addr[local_engine_id][local_handshake_port] = local_kv_caches_base_addr
         self.block_len_per_addr = block_len_per_addr
@@ -1130,9 +1136,14 @@ class KVCacheRecvingThread(threading.Thread):
         sock: zmq.Socket | None = None  # type: ignore
         try:
             sock = self._get_remote_socket(remote_host, remote_handshake_port)
-            ensure_zmq_send(sock, self.encoder.encode((GET_META_MSG, "")), f"{remote_host}:{remote_handshake_port}")
+            request = self.encoder.encode((GET_META_MSG, self.cache_layout))
+            ensure_zmq_send(sock, request, f"{remote_host}:{remote_handshake_port}")
             metadata_bytes = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
+            if metadata_bytes == KV_LAYOUT_MISMATCH:
+                raise ValueError(KV_LAYOUT_MISMATCH.decode())
             agent_meta = self.decoder.decode(metadata_bytes)
+            if agent_meta.cache_layout != self.cache_layout:
+                raise ValueError(KV_LAYOUT_MISMATCH.decode())
             engine_id = agent_meta.engine_id
             assert engine_id != self.local_engine_id, (
                 f"Conflict engine id {engine_id} with local engine id {self.local_engine_id}."
@@ -1939,6 +1950,11 @@ class MooncakeConnectorWorker:
             block_strides=self.block_stride_per_addr,
             ssm_sizes=self._mamba_ssm_size,
             local_ip=get_ip(),
+            cache_layout=(
+                "dsv41_c2_mqa_blocked"
+                if (self.vllm_config.additional_config or {}).get("enable_deepgemm_c2_blocked_pages")
+                else ""
+            ),
         )
         self.xfer_handshake_metadata = metadata
 
@@ -1979,6 +1995,7 @@ class MooncakeConnectorWorker:
                 self.kv_cache_config,
                 self.kv_caches,
                 self._prefill_pp_layer_partition,
+                cache_layout=metadata.cache_layout,
             )
             self.kv_recv_thread.start()
 

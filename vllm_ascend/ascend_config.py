@@ -697,6 +697,8 @@ class AscendConfig:
     enable_deepgemm_c2_projection: bool = False
     enable_deepgemm_lmhead: bool = False
     enable_deepgemm_mqa_indexer: bool = False
+    # P and D must both register and fill the C2 blocked index pages.
+    enable_deepgemm_c2_blocked_pages: bool = False
     enable_deepgemm_qkv_projection: bool = False
     enable_tilekernels_qkv_norm: bool = False
     # Complete deepinfer/model_executor/layers/tilelang_ops directory from

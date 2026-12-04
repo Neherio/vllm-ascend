@@ -108,3 +108,39 @@ def test_refresh_visible_groups_from_allocated_index_pages():
                     sf = raw_scale[page, : groups * 8].reshape(groups, 32)
                     expected[page, :groups, 0] = torch.cat((k, sf), dim=-1)
         torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_blocked_c2_writer_replays_with_split_prefill_view(slot_dtype):
+    """Replay changed slots and compare all bytes, including unused rows and ring padding."""
+    pages, rows, tokens = 4, 64, 128
+    device = "npu"
+    torch.manual_seed(4911)
+    arena = torch.full((pages * (131072 + 4352),), 93, dtype=torch.uint8, device=device)
+    key = arena.as_strided((pages, rows, 1, 64), (131072, 64, 64, 1), 18432)
+    scale = arena.as_strided((pages, rows, 1, 4), (131072, 4, 4, 1), 18432 + 4096)
+    dense = arena[pages * 131072 :].view(pages, rows, 1, 68)
+    ref_key, ref_scale = torch.full_like(key, 93), torch.full_like(scale, 93)
+    x = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
+    slots = torch.full((tokens, 2), -1, dtype=slot_dtype, device=device)
+    write_mxfp4_indexer_cache(x, slots, key, scale, blocked=dense)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        write_mxfp4_indexer_cache(x, slots, key, scale, blocked=dense)
+
+    seq = torch.arange(tokens, dtype=slot_dtype)
+    for shift in (0, 55, 24):
+        address = torch.stack(((seq // rows + shift) % pages, (seq + shift) % rows), dim=1)
+        address[::7] = -1
+        slots.copy_(address)
+        x.neg_()
+        graph.replay()
+        write_mxfp4_indexer_cache(x, slots, ref_key, ref_scale)
+        # Compose the two layout contracts independently of the fused writer.
+        expected = torch.full_like(arena, 93)
+        expected.as_strided(key.shape, key.stride(), key.storage_offset()).copy_(ref_key)
+        expected.as_strided(scale.shape, scale.stride(), scale.storage_offset()).copy_(ref_scale)
+        blocked_keys = ref_key.view(pages, rows, 2, 32).transpose(1, 2).reshape(pages, 4096)
+        blocked_scales = ref_scale.view(pages, 4, 16, 2, 2).transpose(2, 3).reshape(pages, 256)
+        expected[pages * 131072 :].view(pages, 4352).copy_(torch.cat((blocked_keys, blocked_scales), dim=1))
+        assert torch.equal(arena, expected)

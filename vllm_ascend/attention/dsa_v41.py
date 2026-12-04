@@ -949,8 +949,9 @@ class AscendDSAV41Impl:
             else:
                 from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import page_view, select
 
+                blocked = context.get(self.index_k_source_prefix + "_blocked")
                 selected = select(
-                    page_view(source_cache),
+                    blocked.kv_cache if blocked is not None else page_view(source_cache),
                     query,
                     sf,
                     weights,
@@ -961,6 +962,7 @@ class AscendDSAV41Impl:
                     shared.topk_indices[:num_tokens],
                     None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens],
                     plan=plan,
+                    blocked_layout=blocked is not None,
                 )
             if selected is None:
                 raise RuntimeError(f"MQA input contract failed for layer {self.role.layer_idx}")
@@ -2428,6 +2430,8 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
             return DeepseekV41SWABackend
 
         if isinstance(spec, AscendMLAAttentionSpec):
+            if getattr(spec, "cache_dtype_str", None) == "dsv41_c2_mqa_blocked":
+                return DeepseekV41FoldedIndexBackend
             if spec.tokens_per_state == 8 and spec.head_size == 544:
                 return DeepseekV41FoldedIndexBackend
             if spec.scale_dim:

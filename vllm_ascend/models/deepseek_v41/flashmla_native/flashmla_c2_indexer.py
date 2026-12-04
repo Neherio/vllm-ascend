@@ -351,6 +351,7 @@ def paged_logits(
     ratio=2,
     return_rows=False,
     plan=None,
+    blocked_layout=False,
 ):
     from vllm_ascend.ops.deepgemm import load_deepgemm
 
@@ -380,12 +381,26 @@ def paged_logits(
         schedule,
         max_context,
         owners,
-        False,
+        blocked_layout,
     )
     return (scores, visible, owners, table) if return_rows else (scores, visible)
 
 
-def select(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
+def select(
+    views,
+    query,
+    scale,
+    weights,
+    positions,
+    slots,
+    metadata,
+    max_context,
+    output,
+    lengths,
+    *,
+    plan=None,
+    blocked_layout=False,
+):
     import deep_select
 
     topk = output.shape[1]
@@ -393,7 +408,18 @@ def select(views, query, scale, weights, positions, slots, metadata, max_context
     if output.dtype != torch.int32 or output.stride(1) != 1 or output.stride(0) * output.element_size() % out_alignment:
         return None
     result = paged_logits(
-        views, query, scale, weights, positions, slots, metadata, max_context, topk, lengths, plan=plan
+        views,
+        query,
+        scale,
+        weights,
+        positions,
+        slots,
+        metadata,
+        max_context,
+        topk,
+        lengths,
+        plan=plan,
+        blocked_layout=blocked_layout,
     )
     if result is None:
         return None
