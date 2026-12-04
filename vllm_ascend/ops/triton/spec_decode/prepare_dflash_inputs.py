@@ -88,6 +88,7 @@ def _prepare_dflash_inputs_kernel(
     # Outputs
     out_input_ids_ptr,
     out_query_positions_ptr,
+    out_is_padding_ptr,
     out_query_start_loc_ptr,
     out_seq_lens_ptr,
     out_query_slot_mapping_ptr,
@@ -116,8 +117,8 @@ def _prepare_dflash_inputs_kernel(
     parallel_drafting_token_id,
     block_size,
     block_stride,
-    num_query_per_req,
-    num_speculative_steps,
+    num_query_per_req: tl.constexpr,
+    num_speculative_steps: tl.constexpr,
     max_num_reqs,
     max_num_tokens,
     max_model_len,
@@ -132,15 +133,17 @@ def _prepare_dflash_inputs_kernel(
     REQUEST_PADDING_BLOCK_SIZE: tl.constexpr,
     SAMPLE_PADDING_BLOCK_SIZE: tl.constexpr,
     QUERY_PADDING_BLOCK_SIZE: tl.constexpr,
+    PADDING_STRIDE: tl.constexpr,
+    SINGLE_WORKER: tl.constexpr,
     packed_coordinates=None,
     packed_flat=None,
     PACKED_PAGE_SHIFT: tl.constexpr = -1,
     PACKED_COMPRESSED: tl.constexpr = 0,
 ):
     req_idx = tl.program_id(0)
-    worker_idx = tl.program_id(1)
+    worker_idx = 0 if SINGLE_WORKER else tl.program_id(1)
     num_reqs = tl.num_programs(0)
-    workers_per_req = tl.num_programs(1)
+    workers_per_req = 1 if SINGLE_WORKER else tl.num_programs(1)
 
     global_worker_idx = req_idx * workers_per_req + worker_idx
     total_workers = num_reqs * workers_per_req
@@ -267,6 +270,13 @@ def _prepare_dflash_inputs_kernel(
 
     # Graph-safety padding. Each range is balanced across the full launch grid.
     last_query_end = num_reqs * num_query_per_req
+
+    # Write each mask tile from one worker, including the live/padded boundary.
+    for base in range(
+        global_worker_idx * QUERY_PADDING_BLOCK_SIZE, max_num_tokens, total_workers * QUERY_PADDING_BLOCK_SIZE
+    ):
+        row = base + tl.arange(0, QUERY_PADDING_BLOCK_SIZE)
+        tl.store(out_is_padding_ptr + row * PADDING_STRIDE, row >= last_query_end, mask=row < max_num_tokens)
 
     # query_start_loc: [num_reqs, max_num_reqs + 1)
     qs_pad_count = max_num_reqs + 1 - num_reqs
@@ -399,6 +409,7 @@ def prepare_dflash_inputs_triton(
     _prepare_dflash_inputs_kernel[(num_reqs, workers_per_req)](
         input_buffers.input_ids,
         input_buffers.positions,
+        input_buffers.is_padding,
         input_buffers.query_start_loc,
         input_buffers.seq_lens,
         query_slot_mapping,
@@ -439,6 +450,8 @@ def prepare_dflash_inputs_triton(
         REQUEST_PADDING_BLOCK_SIZE=_REQUEST_PADDING_BLOCK_SIZE,
         SAMPLE_PADDING_BLOCK_SIZE=_SAMPLE_PADDING_BLOCK_SIZE,
         QUERY_PADDING_BLOCK_SIZE=_QUERY_PADDING_BLOCK_SIZE,
+        PADDING_STRIDE=input_buffers.is_padding.stride(0),
+        SINGLE_WORKER=workers_per_req == 1,
         packed_coordinates=packed.coordinates if packed is not None else None,
         packed_flat=packed.flat if packed is not None else None,
         PACKED_PAGE_SHIFT=packed.page_shift if packed is not None else -1,
@@ -446,9 +459,3 @@ def prepare_dflash_inputs_triton(
     )
     if packed is not None:
         packed.batch.publish(input_buffers.query_start_loc, input_buffers.positions, num_reqs, max_num_tokens)
-    # Upstream's prepare kernel also writes is_padding: the query rows above are
-    # real and the rest up to max_num_tokens is padding. MoE layers in the draft
-    # read it to skip padding rows, and graph capture leaves it all True.
-    num_query_tokens = num_reqs * num_query_per_req
-    input_buffers.is_padding[:num_query_tokens].fill_(False)
-    input_buffers.is_padding[num_query_tokens:max_num_tokens].fill_(True)

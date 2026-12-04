@@ -732,6 +732,8 @@ def test_dspark_packed_query_slots_survive_replay(sample_from_anchor):
     with torch.npu.graph(graph):
         prepare_dflash_inputs_triton(*args)
     for dropped in ([0, 0, 3, 1], [3, 2, 0, 2], [1, 1, 2, 3]):
+        # Replays must replace stale padding flags on both sides of the boundary.
+        out.input_buffers.is_padding.logical_not_()
         data.num_rejected.copy_(torch.tensor(dropped, dtype=data.num_rejected.dtype, device="npu"))
         graph.replay()
         torch.npu.synchronize()
