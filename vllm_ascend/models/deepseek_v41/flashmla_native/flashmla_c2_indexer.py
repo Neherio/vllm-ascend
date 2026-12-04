@@ -227,8 +227,11 @@ def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows):
     owners = ends.new_empty(tokens, dtype=torch.int32)
     visible = ends.new_empty(tokens, dtype=torch.int32)
     table = metadata.block_table.new_empty((tokens, pages))
-    # Keep token parallelism for smaller batches and single-query workloads.
-    if ends.numel() >= 32 and tokens >= 2 * ends.numel():
+    # At small batch sizes, group short speculative queries but keep token
+    # parallelism when one long request could dominate the work.
+    requests = ends.numel()
+    grouped = requests >= 32 or (requests >= 8 and 0 < getattr(metadata, "max_query_len", 0) <= 8)
+    if grouped and tokens >= 2 * requests:
         _mqa_rows_by_request[(min(64, ends.numel()),)](
             ends,
             positions,

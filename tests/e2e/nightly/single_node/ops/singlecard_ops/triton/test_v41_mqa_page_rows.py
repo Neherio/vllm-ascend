@@ -9,8 +9,9 @@ from vllm_ascend.models.deepseek_v41.flashmla_native.flashmla_c2_indexer import 
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
-def test_mqa_pages_follow_request_while_visibility_follows_token(ratio):
-    requests, tokens, columns = 32, 104, 1029
+@pytest.mark.parametrize("requests", [8, 32])
+def test_mqa_pages_follow_request_while_visibility_follows_token(ratio, requests):
+    tokens, columns = requests * 3 + 8, 1029
     page_rows = 128 // ratio
     starts = torch.empty(requests + 1, dtype=torch.int32, device="npu")
     used = torch.empty(requests, dtype=torch.int32, device="npu")
@@ -18,12 +19,14 @@ def test_mqa_pages_follow_request_while_visibility_follows_token(ratio):
     positions = torch.empty(tokens, dtype=torch.int64, device="npu")
     slots = torch.empty_like(positions)
     lengths = torch.empty(tokens, dtype=torch.int32, device="npu")
-    metadata = SimpleNamespace(num_reqs=requests, block_table=pages, query_start_loc=starts, cache_seq_lens=used)
+    metadata = SimpleNamespace(
+        num_reqs=requests, max_query_len=8, block_table=pages, query_start_loc=starts, cache_seq_lens=used
+    )
 
     def update(step):
-        widths = torch.tensor(([0, 7, 2, 3] if step == 0 else [5, 0, 3, 4]) * 8)
+        widths = torch.tensor(([0, 7, 2, 3] if step == 0 else [5, 0, 3, 4]) * (requests // 4))
         offsets = torch.cat((torch.zeros(1, dtype=torch.int32), widths.cumsum(0, dtype=torch.int32)))
-        ends = torch.tensor([0, 1, 27, columns * page_rows - 3] * 8).roll(step)
+        ends = torch.tensor([0, 1, 27, columns * page_rows - 3] * (requests // 4)).roll(step)
         table = torch.arange(requests * columns, dtype=torch.int32).view(requests, columns) + step
         pos = torch.zeros(tokens, dtype=torch.int64)
         for owner, width in enumerate(widths.tolist()):
