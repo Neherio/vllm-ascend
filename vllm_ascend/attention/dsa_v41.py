@@ -146,6 +146,15 @@ def _config_value(config: Any, name: str, default: Any = None) -> Any:
     return getattr(config, name, default)
 
 
+def _mla_cache_kind(spec: AscendMLAAttentionSpec) -> str:
+    # The source indexer also writes its companion page with its own slots.
+    if spec.cache_dtype_str == "dsv41_c2_mqa_blocked":
+        return "index_k_blocked"
+    if spec.tokens_per_state == 8 and spec.head_size == 544:
+        return "index_k_folded"
+    return "index_k" if spec.scale_dim else "long_kv"
+
+
 def build_replay_swa_visible_lens(
     window_size: int,
     query_start_loc: torch.Tensor,
@@ -1232,14 +1241,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         elif isinstance(kv_cache_spec, AscendSlidingWindowMLASpec):
             self._cache_kind = "swa"
         elif isinstance(kv_cache_spec, AscendMLAAttentionSpec):
-            # make_folded_index_cache_spec packs eight index rows into one:
-            # 8 * (128 / 2 FP4 bytes + 128 / 32 scale bytes) = 544 bytes.
-            # Its scales are inline (scale_dim=0), like long KV, so identify
-            # this layout first to avoid treating it as compressed long KV.
-            if kv_cache_spec.tokens_per_state == 8 and kv_cache_spec.head_size == 544:
-                self._cache_kind = "index_k_folded"
-            else:
-                self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
+            self._cache_kind = _mla_cache_kind(kv_cache_spec)
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._draft_only_native_swa = (
@@ -2430,11 +2432,10 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
             return DeepseekV41SWABackend
 
         if isinstance(spec, AscendMLAAttentionSpec):
-            if getattr(spec, "cache_dtype_str", None) == "dsv41_c2_mqa_blocked":
+            kind = _mla_cache_kind(spec)
+            if kind in ("index_k_folded", "index_k_blocked"):
                 return DeepseekV41FoldedIndexBackend
-            if spec.tokens_per_state == 8 and spec.head_size == 544:
-                return DeepseekV41FoldedIndexBackend
-            if spec.scale_dim:
+            if kind == "index_k":
                 return DeepseekV41IndexerBackend
             return DeepseekV41AttentionBackend
         raise TypeError(f"Unsupported V4.1 cache spec: {type(spec).__name__}")

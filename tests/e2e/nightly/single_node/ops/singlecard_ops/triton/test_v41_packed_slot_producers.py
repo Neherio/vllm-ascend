@@ -144,25 +144,26 @@ def test_padded_prefix_only(rows):
 @pytest.mark.parametrize("native_long", [False, True])
 def test_c1_c2_share_manager_pages_and_publish_distinct_packed_slots(native_long):
     case = target_case(req_count=64, rows_per_req=4, capacity=256, groups=2)
-    layouts = [(64, 2), (64, 2), (128, 1), (128, 1), (16, 8)]
+    layouts = [(64, 2), (64, 2), (128, 1), (128, 1), (16, 8), (64, 2)]
     attn, builders = make_builders(layouts, case.capacity)
-    for b, kind in zip(builders, ("long_kv", "index_k", "long_kv", "index_k", "index_k_folded")):
+    for b, kind in zip(builders, ("long_kv", "index_k", "long_kv", "index_k", "index_k_folded", "index_k_blocked")):
         b._cache_kind = kind
         b._producer_slots = None
         if kind == "long_kv" and native_long:
             b._flat_slot_mapping = b._flat_slot_mapping.int()
     # The manager can enumerate an index builder before its long writer.
-    mixed = [[attn[i][0] for i in (1, 0, 3, 2, 4)], []]
+    mixed = [[attn[i][0] for i in (1, 0, 3, 2, 4, 5)], []]
     case.blocks.packed_slots = PackedSlotPlan.bind(mixed, case.raw)
     assert builders[0]._producer_slots is builders[1]._producer_slots
     assert builders[2]._producer_slots is builders[3]._producer_slots
     assert builders[0]._producer_slots is not builders[2]._producer_slots
     assert builders[4]._producer_slots is None
+    assert builders[5]._producer_slots is None
 
     def deny_fallback(*args, **kwargs):
         pytest.fail("A regular decode step should have published the mixed target layouts")
 
-    for builder in builders[:-1]:
+    for builder in builders[:4]:
         builder._device_backend = SimpleNamespace(build_packed_cache_slot_mapping=deny_fallback)
 
     def produce():
@@ -187,7 +188,7 @@ def test_c1_c2_share_manager_pages_and_publish_distinct_packed_slots(native_long
                 raw[lo:hi] = case.host_tables[0][req, token_pos // 128] * 128 + token_pos % 128
         torch.testing.assert_close(case.raw[0].cpu().long(), raw)
         shared = {}
-        for builder, (page, ratio) in zip(builders[:-1], layouts):
+        for builder, (page, ratio) in zip(builders[:4], layouts):
             builder.common_v41_metadata = shared
             common = SimpleNamespace(
                 slot_mapping=case.raw[0], query_start_loc=case.loc, query_start_loc_cpu=case.loc_cpu

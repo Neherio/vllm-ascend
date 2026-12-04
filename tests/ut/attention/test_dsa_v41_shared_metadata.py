@@ -13,7 +13,7 @@ from tests.ut.attention.test_dsa_v41_cp import LAYER, PREFIXES, _batch, _build_p
 from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.models.deepseek_v41.cache_config import make_blocked_c2_index_spec, make_folded_index_cache_spec
 
 builders = pcp_builders
 
@@ -245,10 +245,15 @@ class TestSharedPCPMetadata:
         assert metadata.global_metadata.qli_metadata is None
 
     @pytest.mark.parametrize("scenario", ["prefill", "decode"])
-    def test_folded_index_only_builds_resource_metadata(self, builders, monkeypatch, scenario):
+    @pytest.mark.parametrize(
+        ("make_spec", "kind"),
+        [(make_folded_index_cache_spec, "index_k_folded"), (make_blocked_c2_index_spec, "index_k_blocked")],
+    )
+    def test_companion_index_only_builds_resource_metadata(self, builders, monkeypatch, scenario, make_spec, kind):
         owner = builders(specialized=True)["index_k"]
-        spec = AscendMLAAttentionSpec(
-            block_size=8, num_kv_heads=1, head_size=544, dtype=torch.uint8, tokens_per_state=8
+        spec = make_spec(block_size=8)
+        assert dsa_v41.DeepseekV41CacheLayer.get_attn_backend(SimpleNamespace(spec=spec)) is (
+            dsa_v41.DeepseekV41FoldedIndexBackend
         )
         builder = dsa_v41_cp.AscendDSAV41PCPFoldedIndexMetadataBuilder(
             spec, owner.layer_names, owner.vllm_config, torch.device("cpu")
@@ -262,7 +267,7 @@ class TestSharedPCPMetadata:
         metadata = builder.build(0, batch.local, pcp_context=batch.context, pcp_cache_group_idx=0)
         for plane in (metadata, metadata.global_metadata):
             if plane is not None:
-                assert plane.cache_kind == "index_k_folded"
+                assert plane.cache_kind == kind
                 assert plane.slot_mapping.numel() == 0
                 assert plane.smla_metadata is None
                 assert plane.qli_metadata is None
