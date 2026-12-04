@@ -42,6 +42,7 @@ def context(backend_module):
         lora_config=None,
         deepgemm_mega_moe_low_latency=None,
         enable_deepgemm_mega_gate=False,
+        enable_deepgemm_mhc_fp8_handoff=False,
     )
     group = SimpleNamespace(world_size=8, device_group=object(), cpu_group=object())
     backend.get_current_vllm_config = lambda: config
@@ -330,6 +331,21 @@ def test_two_shared_experts_keep_routed_expert_count_and_topk(context):
     assert dependency.SymmBuffer.call_args.kwargs["num_shared_experts"] == 2
 
 
+@pytest.mark.parametrize(
+    ("model_type", "handoff", "expected"),
+    [
+        ("deepseek_v41", True, 1),
+        ("deepseek_v41", False, 0),
+        ("deepseek_v4", True, 0),
+    ],
+)
+def test_moe_quant_scale_matches_mhc_producer(context, model_type, handoff, expected):
+    backend, config, _, _ = context
+    config.model_config.hf_text_config.model_type = model_type
+    config.enable_deepgemm_mhc_fp8_handoff = handoff
+    assert backend.DeepGemmExperts(layer()).mx_scale_alg == expected
+
+
 def test_configured_shared_expert_cannot_be_silently_skipped(context):
     backend, config, _, _ = context
     config.model_config.hf_text_config.n_shared_experts = 1
@@ -375,7 +391,8 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
     result_module = SimpleNamespace(FusedExpertsResult=lambda **kwargs: SimpleNamespace(**kwargs))
     dependency.fp8_fp4_mega_moe.side_effect = lambda out, *args, **kwargs: out.fill_(2)
 
-    def quant_out(value, out, scale):
+    def quant_out(value, out, scale, scale_alg):
+        assert scale_alg == 0
         assert out.data_ptr() == adapter.buffer.x.data_ptr()
         assert scale.data_ptr() == adapter.buffer.x_sf.data_ptr()
         out.copy_(quantized)
@@ -654,7 +671,8 @@ def test_large_prefill_does_not_synchronize_host(context, tokens):
     dependency.fp8_fp4_mega_moe.reset_mock()
     stream = MagicMock()
 
-    def quant(x, out, scale):
+    def quant(x, out, scale, scale_alg):
+        assert scale_alg == 0
         out.copy_(x.to(torch.float8_e4m3fn))
         scale.view(torch.uint8).fill_(127)
 

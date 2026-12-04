@@ -15,6 +15,7 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import is_deepseek_v41
 
 # The pinned kernel launches this many Cube blocks and waits for all of them.
@@ -106,7 +107,14 @@ class DeepGemmExperts:
         self.topk = moe.experts_per_token
         self.activation_clamp = moe.swiglu_limit
         self.max_tokens = config.scheduler_config.max_num_batched_tokens
-        self.low_latency = get_ascend_config().deepgemm_mega_moe_low_latency
+        ascend_config = get_ascend_config()
+        # Match MegaMHC's E8M0 exponent when a batch needs separate quantization.
+        self.mx_scale_alg = (
+            DynamicMXQuantScaleAlg.CEIL
+            if is_deepseek_v41(text) and ascend_config.enable_deepgemm_mhc_fp8_handoff
+            else DynamicMXQuantScaleAlg.MAX_EXPONENT
+        )
+        self.low_latency = ascend_config.deepgemm_mega_moe_low_latency
         if self.low_latency and self.max_tokens > 4096:
             raise ValueError("Explicit DeepGEMM low latency requires max_num_batched_tokens <= 4096")
         self.expert_tokens = (
@@ -325,7 +333,7 @@ class DeepGemmExperts:
         ):
             # The CANN binding reinterprets the scale bytes as E8M0.
             scale_bytes = scale.view(torch.uint8).view(count, self.hidden // 64, 2)
-            torch.ops._C_ascend.dynamic_mx_quant_out(x, activation, scale_bytes)
+            torch.ops._C_ascend.dynamic_mx_quant_out(x, activation, scale_bytes, self.mx_scale_alg)
         routed_ids = self.topk_ids[:count]
         routed_weights = self.topk_weights[:count]
         # Shared experts have their own kernel path and do not use this factor.

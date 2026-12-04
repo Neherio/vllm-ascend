@@ -42,7 +42,7 @@ const int64_t INT4_NUMS_IN_INT32 = 8;
 constexpr int64_t DSA_SLOT_MAPPING_FLAT = 1;
 constexpr int64_t DSA_SLOT_MAPPING_BLOCK_OFFSET = 2;
 
-void dynamic_mx_quant_out_meta(const at::Tensor& x, at::Tensor out, at::Tensor scale) {}
+void dynamic_mx_quant_out_meta(const at::Tensor& x, at::Tensor out, at::Tensor scale, int64_t scale_alg) {}
 
 c10::SymInt ceil_div(const c10::SymInt& value, int64_t divisor)
 {

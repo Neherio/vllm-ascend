@@ -2968,7 +2968,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "              int dst_type=36) -> (Tensor y, Tensor mxscale)");
     ops.impl("situ_mx_quant", torch::kPrivateUse1, &vllm_ascend::situ_mx_quant);
 
-    ops.def("dynamic_mx_quant_out(Tensor x, Tensor(a!) out, Tensor(b!) scale) -> ()");
+    ops.def("dynamic_mx_quant_out(Tensor x, Tensor(a!) out, Tensor(b!) scale, int scale_alg=0) -> ()");
     ops.impl("dynamic_mx_quant_out", torch::kPrivateUse1, &vllm_ascend::dynamic_mx_quant_out);
     ops.def("deepgemm_borrow_npu_view(Tensor(a) view, Tensor owner) -> Tensor(a)");
     ops.impl("deepgemm_borrow_npu_view", torch::kPrivateUse1, &vllm_ascend::deepgemm_borrow_npu_view);
