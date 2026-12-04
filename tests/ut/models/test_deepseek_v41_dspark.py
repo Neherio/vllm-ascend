@@ -228,6 +228,7 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
     model = SimpleNamespace(
         embed_tokens=MagicMock(return_value=hidden),
         hc_mult=4,
+        _initial_pre_mix=torch.eye(4)[:1].repeat(4, 1),
         use_sequence_parallel_moe=True,
         needs_moe_input_ids=False,
         layers={"40": Layer()},
@@ -343,6 +344,7 @@ def test_v41_draft_shard_before_hc_expansion(
     model = SimpleNamespace(
         embed_tokens=MagicMock(return_value=hidden),
         hc_mult=hc_mult,
+        _initial_pre_mix=torch.eye(hc_mult, dtype=dtype)[:1].repeat(4, 1),
         use_sequence_parallel_moe=sequence_parallel,
         layers={"40": Layer(), "41": Layer()},
     )
@@ -415,6 +417,8 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
             )
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=5),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=8),
         model_config=SimpleNamespace(dtype=torch.float16),
         quant_config=quant_config,
     )
@@ -454,6 +458,8 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     assert linear.call_args.kwargs["quant_config"] is quant_config
     assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
     assert model.layers["42"].markov_head is model.markov_head
+    assert "_initial_pre_mix" not in model.state_dict()
+    assert torch.equal(model._initial_pre_mix, torch.eye(4)[:1].repeat(8, 1))
     assert len(draft_impls) == 3
     for impl in draft_impls:
         assert impl._oproj_buffer_pool is model._oproj_buffer_pool
@@ -489,6 +495,8 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
             )
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=5),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=8),
         model_config=SimpleNamespace(dtype=torch.float16),
         quant_config=quant_config,
     )

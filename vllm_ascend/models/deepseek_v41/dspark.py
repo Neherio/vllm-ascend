@@ -188,6 +188,14 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         config = normalize_deepseek_v41_config(draft_model_config.hf_text_config)
         self.config = config
         self.hc_mult = config.hc_mult
+        # Every speculative step starts with the same one-hot HC weights.
+        max_rows = max(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
+        initial_mix = torch.zeros((max_rows, self.hc_mult), dtype=torch.float32)
+        initial_mix[:, 0] = 1
+        self.register_buffer("_initial_pre_mix", initial_mix, persistent=False)
         self.hidden_size = config.hidden_size
         self.block_size = int(config.dspark_block_size)
         self.target_layer_ids = list(config.dspark_target_layer_ids)
@@ -328,8 +336,12 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
         hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
-        pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
-        pre_mix[:, 0] = 1.0
+        rows = hidden_states.shape[0]
+        pre_mix = self._initial_pre_mix[:rows]
+        if rows > self._initial_pre_mix.shape[0]:
+            # Eager callers may exceed the scheduler and capture limits.
+            pre_mix = self._initial_pre_mix[:1].expand(rows, -1).contiguous()
+        pre_mix = pre_mix.float()
         last_layer = None
         attention_inputs = None
         layers = tuple(self.layers.values())
