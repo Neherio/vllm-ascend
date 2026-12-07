@@ -74,6 +74,16 @@ support the handoff.
 | `deepgemm_mega_moe_low_latency` | bool or null | `null` | Select regular (`false`), low latency (`true`) or auto (`null`). |
 | `enable_deepgemm_mega_gate` | bool | `false` | Use BF16 MegaGate with MegaMoE for eligible routing layers. Compatible with each MegaMoE mode. |
 | `enable_deepgemm_mhc_fp8_handoff` | bool | `false` | Use native MegaMHC activation quantization with an enabled BF16 MegaGate and DeepGEMM MegaMoE. |
+| `enable_deepgemm_mega_mhc_tp` | bool | `false` | Run the MegaMHC boundary at tensor parallel sizes above one. Requires `enable_deepgemm_mega_mhc` and excludes `enable_deepgemm_mhc_fp8_handoff`. |
+
+`enable_deepgemm_mega_mhc_tp` extends the MegaMHC boundary to tensor parallel
+sizes above one. The sublayer output that reaches a boundary is already
+all-reduced there -- `wo_b` is row-parallel, and the MoE returns its `finalize`
+with `reduce_results=True` -- while the residual streams, the `hc_*` projection
+and the norm weight are replicated, so the kernel sees the same full rows it
+sees at TP 1. The TP1-only features stay off in that mode: the MegaMoE fusion
+(`forward_after_mega_mhc`) and the FP8 QKV handoff both keep their own TP 1
+checks, so the boundary falls back to the plain `mega_mhc` call.
 
 ## How to use
 

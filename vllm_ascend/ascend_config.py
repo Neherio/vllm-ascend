@@ -726,6 +726,12 @@ class AscendConfig:
     deepgemm_mega_moe_low_latency: bool | None = None
     enable_deepgemm_mega_gate: bool = False
     enable_deepgemm_mhc_fp8_handoff: bool = False
+    # Run the MegaMHC boundary at tensor_parallel_size > 1. The sublayer output
+    # reaching the boundary is already all-reduced (row-parallel `wo_b`, or the
+    # MoE's `finalize(reduce_results=True)`), and the residual streams, `hc_*_fn`
+    # and the norm weight are replicated, so the kernel sees full rows. Only the
+    # TP1-only features (MegaMoE fusion, FP8 QKV handoff) stay off.
+    enable_deepgemm_mega_mhc_tp: bool = False
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )
@@ -814,6 +820,14 @@ class AscendConfig:
             raise ValueError("enable_deepgemm_mega_gate requires moe_backend='deep_gemm_mega_moe'.")
         if self.enable_deepgemm_mhc_fp8_handoff and not self.enable_deepgemm_mega_gate:
             raise ValueError("enable_deepgemm_mhc_fp8_handoff requires enable_deepgemm_mega_gate.")
+        if self.enable_deepgemm_mega_mhc_tp:
+            if not self.enable_deepgemm_mega_mhc:
+                raise ValueError("enable_deepgemm_mega_mhc_tp requires enable_deepgemm_mega_mhc.")
+            if self.enable_deepgemm_mhc_fp8_handoff:
+                raise ValueError(
+                    "enable_deepgemm_mhc_fp8_handoff is TP1-only and cannot be combined with "
+                    "enable_deepgemm_mega_mhc_tp."
+                )
         if self.deepgemm_mega_moe:
             if self.enable_fused_mc2 != 3:
                 raise ValueError("moe_backend='deep_gemm_mega_moe' requires enable_fused_mc2=3 when set explicitly.")

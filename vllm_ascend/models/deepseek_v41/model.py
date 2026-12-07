@@ -1160,12 +1160,22 @@ class DeepseekV41DecoderLayer(nn.Module):
             comb.unsqueeze(0),
         ).squeeze(0)
 
+    def _mega_mhc_allows_tp(self) -> bool:
+        """`enable_deepgemm_mega_mhc_tp`: let the boundary run at TP > 1.
+
+        The sublayer output reaching a boundary is already all-reduced --
+        `wo_b` is row-parallel, and the MoE returns `finalize(reduce_results=True)`
+        -- while the residual streams, `hc_*_fn` and the norm weight are
+        replicated. The kernel therefore sees the same full rows as at TP1.
+        """
+        return bool(get_ascend_config().enable_deepgemm_mega_mhc_tp)
+
     def _supports_mega_mhc(self, x, residual, norm):
         return (
             self.enable_deepgemm_mega_mhc
             and not self.use_sequence_parallel
             and self.prefill_context_parallel_size == 1
-            and self.mlp.tp_size == 1
+            and (self.mlp.tp_size == 1 or self._mega_mhc_allows_tp())
             and self.hc_mult == 4
             and self.hidden_size > 0
             and self.hidden_size % 1024 == 0
@@ -1188,7 +1198,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             gamma = self.post_attention_layernorm.weight
         op = mega_mhc
         extra = ()
-        if for_attention and hasattr(self.self_attn, "front_qkv_nt"):
+        # The QKV handoff stores into the attention projection's FP8 buffers,
+        # which only exist when attention is not TP-sharded.
+        if for_attention and self.mlp.tp_size == 1 and hasattr(self.self_attn, "front_qkv_nt"):
             from .front_qkv_handoff import mhc_qkv
 
             op = mhc_qkv
