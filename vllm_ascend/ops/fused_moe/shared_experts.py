@@ -1273,17 +1273,26 @@ class AscendSharedExperts:
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
+        # `self.quant_type` is the routed experts' type. Mixed-quantization
+        # checkpoints can pair it with a different shared-expert scheme (for
+        # example W8A8MXFP shared weights under W4A8MXFP routed experts), so
+        # prefer the type declared by the shared Gate-Up linear's scheme and
+        # fall back to the routed type when the scheme declares nothing.
+        shared_scheme = getattr(getattr(self.layer.gate_up_proj, "quant_method", None), "quant_method", None)
+        shared_quant_type = getattr(shared_scheme, "quant_type", None)
+        if not isinstance(shared_quant_type, QuantType) or shared_quant_type is QuantType.NONE:
+            shared_quant_type = self.quant_type
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
-        if has_quantized_shared_without_lora and self.quant_type in (QuantType.W8A8, QuantType.W4A8):
+        if has_quantized_shared_without_lora and shared_quant_type in (QuantType.W8A8, QuantType.W4A8):
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
-        if has_quantized_shared_without_lora and self.quant_type == QuantType.W4A8MXFP:
+        if has_quantized_shared_without_lora and shared_quant_type == QuantType.W4A8MXFP:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and self.quant_type == QuantType.W8A8MXFP:
+        if not has_lora(self.lora_context) and shared_quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 
