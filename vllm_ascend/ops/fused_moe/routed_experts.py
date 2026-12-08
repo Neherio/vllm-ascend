@@ -51,6 +51,11 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, _should_trans_nz, maybe_trans_nz
 
 
+# e8m0 bit pattern of 1.0 (exponent bias 127): the neutral scale written into
+# the intermediate padding rows of an MX weight-scale parameter.
+_E8M0_UNIT_BYTE = 127
+
+
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     """Unquantized MoE method with Ascend-specific kernels.
 
@@ -430,6 +435,63 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             if vllm_config.model_config.runner_type == "draft":
                 draft_model_config = vllm_config.speculative_config.draft_model_config
                 draft_model_config.draft_moe_quant_type = self.quant_type
+
+    def _load_model_weight_or_group_weight_scale(
+        self,
+        shard_dim: int,
+        expert_data: torch.Tensor,
+        shard_id: str,
+        loaded_weight: torch.Tensor,
+        tp_rank: int,
+        is_scale: bool = False,
+    ):
+        """Place a padded-TP MX scale shard by moving bytes, not e8m0 values.
+
+        With ``tp_shard_with_padding`` (MX alignment padding) upstream narrows
+        the destination to the checkpoint's slice and then fills/copies it.
+        On NPU an element-wise op on a non-contiguous float8_e8m0fnu view is
+        rejected ("ViewCopy on AICPU does not support dtype:
+        DT_FLOAT8_E8M0"), which happens for the last TP rank because the
+        padded shard is wider than the checkpoint remainder. The same bytes
+        copy fine through a uint8 view, so do that here and defer to upstream
+        for every other case.
+        """
+        moe_config = self.moe_config
+        if not (
+            is_scale
+            and moe_config.tp_shard_with_padding
+            and expert_data.dtype == torch.float8_e8m0fnu
+        ):
+            return super()._load_model_weight_or_group_weight_scale(
+                shard_dim=shard_dim,
+                expert_data=expert_data,
+                shard_id=shard_id,
+                loaded_weight=loaded_weight,
+                tp_rank=tp_rank,
+                is_scale=is_scale,
+            )
+
+        destination = expert_data
+        if shard_id in ("w1", "w3") and moe_config.is_act_and_mul:
+            half = destination.shape[shard_dim] // 2
+            destination = destination.narrow(shard_dim, 0 if shard_id == "w1" else half, half)
+        shard_size = destination.shape[shard_dim]
+        expected_size = moe_config.intermediate_size * shard_size // moe_config.intermediate_size_per_partition
+        if loaded_weight.shape[shard_dim] != expected_size:
+            raise ValueError(
+                "Block-aligned TP loading expects an unsharded checkpoint "
+                f"projection of size {expected_size}, got {loaded_weight.shape[shard_dim]}."
+            )
+        start = min(tp_rank * shard_size, expected_size)
+        size = min(shard_size, expected_size - start)
+
+        destination_bytes = destination.view(torch.uint8)
+        # Neutral scale for the padding rows: e8m0 bit pattern of 1.0.
+        destination_bytes.fill_(_E8M0_UNIT_BYTE)
+        if size > 0:
+            destination_bytes.narrow(shard_dim, 0, size).copy_(
+                loaded_weight.narrow(shard_dim, start, size).view(torch.uint8)
+            )
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:

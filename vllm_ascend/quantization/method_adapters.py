@@ -18,8 +18,9 @@
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoeWeightScaleSupported
-from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig
 from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
@@ -30,10 +31,23 @@ from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
 
 from .methods import AscendAttentionScheme, AscendLinearScheme, AscendMoEScheme, is_mx_quant_type
 from .methods.base import PreparedLinearInput
+from .quant_type import QuantType
+
+logger = init_logger(__name__)
 
 # vLLM's typed parameter classes take these through their constructor and expose
 # them as read-only properties, so replaying them via set_weight_attrs raises.
 _VLLM_PARAMETER_CTOR_ATTRS = frozenset({"weight_loader", "output_dim", "input_dim"})
+
+# npu_swiglu_group_quant consumes the gmm1 output (gate [w1] and up [w3]
+# concatenated) and requires that last dim to be a multiple of this many
+# elements. Expressing the same constraint on the per-partition intermediate
+# width gives _MX_INTERMEDIATE_ALIGNMENT.
+_MX_SWIGLU_QUANT_DIM_ALIGNMENT = 128
+_MX_INTERMEDIATE_ALIGNMENT = _MX_SWIGLU_QUANT_DIM_ALIGNMENT // 2
+# MoE schemes that quantize the activation with MX (and therefore hit the
+# alignment above through apply_gmm1_act_quant).
+_MX_ACT_QUANT_MOE_TYPES = frozenset({QuantType.W4A8MXFP, QuantType.W4A4MXFP})
 
 
 def _forwardable_weight_attrs(extra_weight_attrs: dict) -> dict:
@@ -292,6 +306,41 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         # Ascend uses its own MoE communication and forward_impl path.
         # Do not let upstream modular-kernel initialization replace it.
         return None
+
+    def maybe_roundup_sizes(
+        self,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        act_dtype: torch.dtype,
+        moe_parallel_config: FusedMoEParallelConfig,
+    ) -> tuple[int, int]:
+        hidden_size, intermediate_size_per_partition = super().maybe_roundup_sizes(
+            hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config
+        )
+        if self.quant_method.quant_type not in _MX_ACT_QUANT_MOE_TYPES:
+            return hidden_size, intermediate_size_per_partition
+        # Only a pure-TP split maps a checkpoint projection onto one rank.
+        # With expert parallelism the MoE TP size is 1 and the full
+        # intermediate width is used, so there is nothing to pad.
+        if moe_parallel_config.ep_size != 1 or moe_parallel_config.tp_size == 1:
+            return hidden_size, intermediate_size_per_partition
+        width = intermediate_size_per_partition
+        aligned = -(-width // _MX_INTERMEDIATE_ALIGNMENT) * _MX_INTERMEDIATE_ALIGNMENT
+        if aligned == width:
+            return hidden_size, width
+        # The extra rows are zero filled by the weight loader (neutral scales),
+        # so the sharded MoE result is unchanged; see tp_shard_with_padding.
+        self.moe.tp_shard_with_padding = True
+        logger.info_once(
+            "%s: padding the MoE TP shard %d -> %d so the gmm1 output (%d) is a "
+            "multiple of %d, as the MX activation quant requires.",
+            type(self.quant_method).__name__,
+            width,
+            aligned,
+            2 * aligned,
+            _MX_SWIGLU_QUANT_DIM_ALIGNMENT,
+        )
+        return hidden_size, aligned
 
     def create_weights(
         self,
