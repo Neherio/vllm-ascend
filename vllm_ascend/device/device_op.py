@@ -1561,6 +1561,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         swiglu_alpha: float,
         swiglu_beta: float,
     ) -> torch.Tensor:
+        # A5 supports the fused clipped-SwiGLU op. The eager path (two clamps +
+        # sigmoid + mul) was ~9% of a decode step in the CASE=M profile, mostly
+        # because the gate clamp reads a strided slice of the gate_up output.
+        if hasattr(torch_npu, "npu_clipped_swiglu"):
+            return BaseDeviceAdaptor.clipped_swiglu(
+                hidden_states,
+                swiglu_limit,
+                swiglu_alpha,
+                swiglu_beta,
+            )
         hidden_size = hidden_states.shape[-1] // 2
         gate = hidden_states[..., :hidden_size].clamp(max=swiglu_limit)
         up = hidden_states[..., hidden_size:].clamp(

@@ -285,7 +285,7 @@ def test_a5_index_fill_matches_torch_index_fill(shape, dim, indices, value, dtyp
     ("adaptor", "uses_fused_kernel"),
     [
         (BaseDeviceAdaptor, True),
-        (A5DeviceAdaptor, False),
+        (A5DeviceAdaptor, True),
         (Ascend310PDeviceAdaptor, False),
     ],
 )
