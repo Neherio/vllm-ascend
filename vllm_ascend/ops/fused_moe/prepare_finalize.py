@@ -15,7 +15,6 @@
 # This file is a part of the vllm-ascend project.
 
 from abc import ABC, abstractmethod
-from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -44,56 +43,6 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
-
-
-def _all_gather_dp_inputs(
-    dp_group: Any,
-    hidden_states: torch.Tensor,
-    router_logits: torch.Tensor,
-    pad_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack hidden_states and router_logits along the feature dim into one all-gather.
-
-    Router logits are commonly FP32 while hidden_states are BF16; packing via
-    a byte-compatible view of hidden_states.dtype avoids promoting hidden_states
-    to FP32 (which would double collective traffic and alter downstream dtypes).
-    """
-    can_pack = (
-        hidden_states.ndim == 2
-        and router_logits.ndim == 2
-        and (
-            hidden_states.dtype == router_logits.dtype
-            or (
-                router_logits.element_size() >= hidden_states.element_size()
-                and router_logits.element_size() % hidden_states.element_size() == 0
-            )
-        )
-    )
-    if not can_pack:
-        if pad_size > 0:
-            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
-            router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
-        return dp_group.all_gather(hidden_states, 0), dp_group.all_gather(router_logits, 0)
-
-    hidden_dim = hidden_states.shape[-1]
-    router_dtype = router_logits.dtype
-    if router_dtype == hidden_states.dtype:
-        router_packed = router_logits
-    else:
-        router_packed = router_logits.contiguous().view(hidden_states.dtype)
-    router_packed_dim = router_packed.shape[-1]
-
-    merged = torch.cat([hidden_states, router_packed], dim=-1)
-    if pad_size > 0:
-        merged = nn.functional.pad(merged, (0, 0, 0, pad_size))
-
-    gathered = dp_group.all_gather(merged, 0)
-    gathered_hidden, gathered_router = gathered.split([hidden_dim, router_packed_dim], dim=-1)
-    gathered_hidden = gathered_hidden.contiguous()
-    gathered_router = gathered_router.contiguous()
-    if router_dtype != hidden_states.dtype:
-        gathered_router = gathered_router.view(router_dtype)
-    return gathered_hidden, gathered_router
 
 
 class PrepareAndFinalize(ABC):
@@ -565,13 +514,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
             self.num_tokens = hidden_states.shape[0]
             pad_size = max_tokens_across_dp - self.num_tokens
-            # Merge hidden_states and router_logits into a single DP all-gather.
-            hidden_states, router_logits = _all_gather_dp_inputs(
-                self.moe_config.dp_group,
-                hidden_states,
-                router_logits,
-                pad_size,
-            )
+            if pad_size > 0:
+                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+
+            # All-gather across DP group
+            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
+            router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
 
         pertoken_scale = None
         if self.moe_config.pcp_size > 1:
