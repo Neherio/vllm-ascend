@@ -247,3 +247,6 @@ csrc/third_party/
 
 # Compiled Ascend C kernel objects for symm_comm (built by csrc/symm_comm/build.sh)
 vllm_ascend/ops/fused_moe/symm_comm/*.o
+
+# Compiled Ascend C kernel objects for tp_megamoe (built by csrc/tp_megamoe/build.sh)
+vllm_ascend/ops/fused_moe/tp_megamoe/*.o

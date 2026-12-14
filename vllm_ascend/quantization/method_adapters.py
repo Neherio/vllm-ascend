@@ -328,6 +328,21 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
         aligned = -(-width // _MX_INTERMEDIATE_ALIGNMENT) * _MX_INTERMEDIATE_ALIGNMENT
         if aligned == width:
             return hidden_size, width
+        if not getattr(self.quant_method, "use_expert_weight_list", False):
+            from vllm_ascend.ops.fused_moe.tp_megamoe import can_skip_mx_tp_padding_for_tp_fused_mlp
+
+            if can_skip_mx_tp_padding_for_tp_fused_mlp(
+                quant_type=self.quant_method.quant_type,
+                hidden_size=hidden_size,
+                intermediate_size_per_partition=width,
+                moe_parallel_config=moe_parallel_config,
+                moe_config=self.moe,
+            ):
+                logger.info_once(
+                    "[TP_FUSED_MLP] Skipping MoE TP shard padding (%d stays unpadded) for DSV4.1 no-pad kernel.",
+                    width,
+                )
+                return hidden_size, width
         # The extra rows are zero filled by the weight loader (neutral scales),
         # so the sharded MoE result is unchanged; see tp_shard_with_padding.
         self.moe.tp_shard_with_padding = True

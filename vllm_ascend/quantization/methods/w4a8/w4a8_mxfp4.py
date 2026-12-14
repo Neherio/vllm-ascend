@@ -323,6 +323,16 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
         self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
+        if not self.use_expert_weight_list:
+            from vllm_ascend.ops.fused_moe.tp_megamoe import (
+                can_use_tp_fused_mlp_for_layer,
+                prepare_tp_fused_mlp_weights,
+            )
+
+            if can_use_tp_fused_mlp_for_layer(layer, self.quant_type):
+                prepare_tp_fused_mlp_weights(layer)
+                layer._mxfp4_transformed = True
+                return
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
                 "w13_weight": tuple(layer.w13_weight.data.shape),
