@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import os
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
@@ -38,7 +39,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
-from vllm_ascend.ops.activation import AscendSiluAndMul
+from vllm_ascend.ops.activation import AscendSiluAndMul, AscendSiluAndMulWithClamp
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
@@ -100,6 +101,7 @@ class PreparedSharedExpertExecution:
     hidden_states: torch.Tensor
     gate_up_input: LinearInput
     local_dp_metadata: tuple[int, int] | None
+    gate_up_input_ready: torch.npu.Event | None = None
 
 
 @dataclass(frozen=True)
@@ -965,6 +967,8 @@ class AscendSharedExperts:
         self,
         prepared_input: PreparedSharedExpertInput,
         shared_input_ready: torch.npu.Event,
+        *,
+        record_quant_ready: bool = False,
     ) -> PreparedSharedExpertExecution | None:
         """Queue Gate-Up input preparation before the router matmul.
 
@@ -990,10 +994,12 @@ class AscendSharedExperts:
                 mode,
             )
             gate_up_input = self._prepare_gate_up_input(hidden_states)
+            gate_up_input_ready = torch.npu.current_stream().record_event() if record_quant_ready else None
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
             local_dp_metadata=local_dp_metadata,
+            gate_up_input_ready=gate_up_input_ready,
         )
 
     def _prepare_gate_up_input(self, hidden_states: torch.Tensor) -> LinearInput:
@@ -1182,43 +1188,87 @@ class AscendSharedExperts:
         )
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
-    def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
-            return False
+    def _resolve_w8a8_mxfp_fused_clamp(self, gate_up: torch.Tensor) -> float | None:
+        if has_lora(self.lora_context):
+            return None
+
+        act_fn = self.layer.act_fn
+        clamp_value: float | None = None
+        if self.quant_type == QuantType.W8A8MXFP and type(act_fn) is AscendSiluAndMul and self.swiglu_limit == 0.0:
+            clamp_value = 0.0
+        elif (
+            self.quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP)
+            and type(act_fn) is AscendSiluAndMulWithClamp
+            and os.environ.get("VLLM_ASCEND_DISABLE_SHARED_SWIGLU_FUSE", "0") != "1"
+        ):
+            from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
+
+            if (
+                is_dsv41_model()
+                and getattr(act_fn, "alpha", None) == 1.0
+                and getattr(act_fn, "beta", None) == 0.0
+                and getattr(act_fn, "swiglu_limit", None) is not None
+                and float(act_fn.swiglu_limit) > 0.0
+            ):
+                clamp_value = float(act_fn.swiglu_limit)
+
+        if clamp_value is None:
+            return None
 
         # Lazy import: the quantization module imports routed/shared MoE code.
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+            AscendW8A8MXFP8DSDynamicLinearMethod,
+            AscendW8A8MXFP8DynamicLinearMethod,
+        )
 
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
+        valid_scheme_types = (
+            (AscendW8A8MXFP8DynamicLinearMethod, AscendW8A8MXFP8DSDynamicLinearMethod)
+            if clamp_value > 0.0
+            else (AscendW8A8MXFP8DynamicLinearMethod,)
+        )
         # Prepared input bypasses the scheme's input padding and quantization.
         # Limit fusion to the existing kernel's BF16/default-MX contract.
-        return (
-            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
-            and type(self.layer.act_fn) is AscendSiluAndMul
-            and self.swiglu_limit == 0.0
+        if (
+            type(scheme) in valid_scheme_types
             and scheme.dynamic_mx_quant_scale_alg == 0
             and scheme.group_size == MXFP8_ACTIVATION_GROUP_SIZE
             and not any(getattr(down_proj, "mxfp8_tp_padding", (0, 0)))
             and getattr(down_proj, "input_is_parallel", False)
             and gate_up.dtype == torch.bfloat16
             and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
             and gate_up.shape[-1] > 0
             and gate_up.shape[-1] % SWIGLU_MX_INPUT_ALIGNMENT == 0
             and hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
-        )
+        ):
+            return clamp_value
+        return None
+
+    def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
+        return self._resolve_w8a8_mxfp_fused_clamp(gate_up) is not None
 
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
         """Try fused SwiGLU/MX quant, otherwise use the scheme's preparation."""
-        if self._can_fuse_w8a8_mxfp_activation(gate_up):
+        clamp_value = self._resolve_w8a8_mxfp_fused_clamp(gate_up)
+        if clamp_value is not None:
             quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 gate_up,
                 topk_weight=None,
                 group_index=None,
                 dst_type=torch.float8_e4m3fn,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
-                clamp_value=0.0,
+                clamp_value=clamp_value,
             )
+            if clamp_value > 0.0 and not getattr(
+                AscendSharedExperts._prepare_w8a8_mxfp_down_input, "_logged_dsv41_fuse", False
+            ):
+                AscendSharedExperts._prepare_w8a8_mxfp_down_input._logged_dsv41_fuse = True
+                print(
+                    f"[SHARED_W8A8_MXFP_SWIGLU_FUSE] ENABLED shape={tuple(gate_up.shape)} clamp_value={clamp_value}",
+                    flush=True,
+                )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 
         shared_act = self.apply_activation(gate_up)
@@ -1295,6 +1345,26 @@ class AscendSharedExperts:
         if not has_lora(self.lora_context) and shared_quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
+
+    def enqueue_finish_after_event(
+        self,
+        submitted_gate_up: SubmittedSharedExpertGateUp,
+        start_event: torch.npu.Event | None,
+    ) -> tuple[torch.Tensor, torch.npu.Event | None]:
+        """Finish the shared MLP immediately after ``start_event`` on the auxiliary stream.
+
+        Used on the DSV4.1 symm_comm decode path so shared activation, MXFP8
+        quantization, and down projection run during routed GMM1 instead of
+        waiting behind SwigluGroupQuant and colliding with the 64-AIV P3-1
+        unpermute+reduce_scatter kernel. Returns ``(shared_out, ready_event)``
+        so P3-1 can fuse the shared add without a standalone Add kernel.
+        """
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+            if self.multistream_overlap and start_event is not None:
+                torch.npu.current_stream().wait_event(start_event)
+            shared_out = self._finish_shared_mlp(submitted_gate_up, RoutedMoEMilestones())
+            ready_event = torch.npu.current_stream().record_event() if self.multistream_overlap else None
+        return shared_out, ready_event
 
     def wait_for_output(self) -> None:
         """Join a deferred SP shared-output collective on the current stream."""

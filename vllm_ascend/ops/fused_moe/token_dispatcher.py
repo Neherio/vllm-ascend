@@ -362,11 +362,67 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
         )
+        from vllm_ascend.ops.triton.moe_init_routing_triton import register_dsv41_model_from_current_config
+
+        register_dsv41_model_from_current_config()
 
     def token_dispatch(
         self,
         token_dispatch_input: MoETokenDispatchInput,
     ):
+        symm_ag_disp_cfg = getattr(self, "_symm_ag_dispatch_cfg", None)
+        if symm_ag_disp_cfg is not None and self.num_experts_local == self.num_experts:
+            from vllm_ascend.ops.fused_moe.symm_comm import symm_ag_dispatch
+
+            symm_ctx, m_pad, prequantized_mx = symm_ag_disp_cfg
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale, topk_weights_bf16 = (
+                symm_ag_dispatch(
+                    symm_ctx,
+                    token_dispatch_input.hidden_states,
+                    token_dispatch_input.topk_ids,
+                    token_dispatch_input.topk_weights,
+                    m_pad,
+                    num_experts=self.num_experts_local,
+                    prequantized_mx=prequantized_mx,
+                )
+            )
+            return MoETokenDispatchOutput(
+                hidden_states=sorted_hidden_states,
+                dynamic_scale=dynamic_scale,
+                group_list=expert_tokens,
+                group_list_type=1,
+                combine_metadata=MoEAllGatherCombineMetadata(
+                    topk_weights=topk_weights_bf16,
+                    expanded_row_idx=expanded_row_idx,
+                    restore_shape=(symm_ctx.num_ranks * m_pad, symm_ctx.hidden),
+                ),
+            )
+
+        packed_hidden_dim = getattr(self, "_packed_mxfp8_hidden_dim", None)
+        if packed_hidden_dim is not None:
+            from vllm_ascend.ops.triton.moe_init_routing_triton import unpack_gather_sort_mxfp8
+
+            packed_global = token_dispatch_input.hidden_states
+            sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale, topk_weights_bf16 = (
+                unpack_gather_sort_mxfp8(
+                    packed_global,
+                    hidden_dim=packed_hidden_dim,
+                    expert_num=self.num_experts_local,
+                    top_k=self.top_k,
+                )
+            )
+            return MoETokenDispatchOutput(
+                hidden_states=sorted_hidden_states,
+                dynamic_scale=dynamic_scale,
+                group_list=expert_tokens,
+                group_list_type=1,
+                combine_metadata=MoEAllGatherCombineMetadata(
+                    topk_weights=topk_weights_bf16,
+                    expanded_row_idx=expanded_row_idx,
+                    restore_shape=(packed_global.shape[0], packed_hidden_dim),
+                ),
+            )
+
         quant_type = token_dispatch_input.quant.quant_type
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
@@ -458,11 +514,73 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
-        )
+        probs = combine_metadata.topk_weights.to(hidden_states.dtype)
+        symm_rs_cfg = getattr(self, "_symm_unpermute_rs_cfg", None)
+        if (
+            symm_rs_cfg is not None
+            and bias is None
+            and self.num_experts_local == self.num_experts
+            and len(combine_metadata.restore_shape) == 2
+        ):
+            symm_ctx, m_pad, m_loc = symm_rs_cfg
+            m_global = symm_ctx.num_ranks * m_pad
+            if (
+                hidden_states.dtype == torch.bfloat16
+                and probs.dtype == torch.bfloat16
+                and combine_metadata.expanded_row_idx.dtype == torch.int32
+                and probs.shape == (m_global, symm_ctx.top_k)
+                and hidden_states.shape == (m_global * symm_ctx.top_k, symm_ctx.hidden)
+            ):
+                from vllm_ascend.ops.fused_moe.symm_comm import symm_unpermute_reduce_scatter
+
+                shared_out = None
+                early_shared = getattr(self, "_symm_early_shared_out", None)
+                if early_shared is not None:
+                    cand_shared, shared_ready_evt = early_shared
+                    if (
+                        cand_shared is not None
+                        and cand_shared.dim() == 2
+                        and cand_shared.dtype == torch.bfloat16
+                        and cand_shared.shape == (m_loc, symm_ctx.hidden)
+                    ):
+                        if shared_ready_evt is not None:
+                            torch.npu.current_stream().wait_event(shared_ready_evt)
+                        shared_out = cand_shared
+
+                final_hidden_states = symm_unpermute_reduce_scatter(
+                    symm_ctx,
+                    hidden_states,
+                    combine_metadata.expanded_row_idx,
+                    probs,
+                    m_pad=m_pad,
+                    m_loc=m_loc,
+                    shared_out=shared_out,
+                )
+                self._symm_rs_completed = True
+                self._symm_rs_fused_shared = shared_out is not None
+                return final_hidden_states
+        if self.num_experts_local == self.num_experts:
+            from vllm_ascend.ops.triton.moe_init_routing_triton import (
+                can_use_fast_moe_unpermute,
+                fast_moe_unpermute,
+            )
+
+            if can_use_fast_moe_unpermute(hidden_states, combine_metadata.expanded_row_idx, probs):
+                final_hidden_states = fast_moe_unpermute(
+                    hidden_states, combine_metadata.expanded_row_idx, probs
+                )
+            else:
+                final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                    permuted_tokens=hidden_states,
+                    sorted_indices=combine_metadata.expanded_row_idx,
+                    probs=probs,
+                )
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=combine_metadata.expanded_row_idx,
+                probs=probs,
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 

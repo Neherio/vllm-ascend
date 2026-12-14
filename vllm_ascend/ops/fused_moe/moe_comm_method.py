@@ -173,6 +173,11 @@ class MoECommMethod(ABC):
         )
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
+        early_shared_cb = getattr(self.token_dispatcher, "_symm_early_shared_cb", None)
+        if early_shared_cb is not None:
+            after_dispatch_evt = maybe_record_event()
+            self.token_dispatcher._symm_early_shared_out = early_shared_cb(after_dispatch_evt)
+
         mlp_compute_input = build_mlp_compute_input(
             fused_experts_input=fused_experts_input,
             token_dispatch_output=token_dispatch_output,
