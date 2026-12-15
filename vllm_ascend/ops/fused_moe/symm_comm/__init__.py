@@ -3,19 +3,23 @@
 # Ascend 950DT (dav-3510) SHMEM/UBMEM low-latency DP collective fusion for
 # DeepSeek-V4.1 CASE=M (EP=0, DP<=8):
 #   - P3-2 (fused): Fused MXFP8+TopK UBMEM P2P AllGather + Unpack/Sort/Gather (`symm_ag_dispatch`)
-#   - P3-2 (legacy): Fused MXFP8+TopK Pack + UBMEM P2P AllGather (`symm_pack_allgather`)
 #   - P3-1: Fused Unpermute + UBMEM P2P ReduceScatter (+ Shared Add) (`symm_unpermute_reduce_scatter`)
+#
+# Backed by standard ACLNN custom ops registered in `torch.ops._C_ascend`:
+#   - `torch.ops._C_ascend.npu_symm_ag_dispatch`
+#   - `torch.ops._C_ascend.npu_symm_unpermute_rs_add`
 #
 # Strictly gated to DeepSeek-V4.1 + EP=0 + DP in [2, 8] + non-SP + PCP=1.
 # Disable toggles:
 #   - VLLM_ASCEND_DISABLE_SYMM_COMM=1         (disables all P3 kernels)
-#   - VLLM_ASCEND_DISABLE_SYMM_AG=1           (disables P3-2 both fused and legacy)
-#   - VLLM_ASCEND_DISABLE_SYMM_AG_DISPATCH=1  (disables fused symm_ag_dispatch, falls back to P3-2+Triton)
+#   - VLLM_ASCEND_DISABLE_SYMM_AG=1           (disables P3-2 symm_ag_dispatch)
+#   - VLLM_ASCEND_DISABLE_SYMM_AG_DISPATCH=1  (disables P3-2 symm_ag_dispatch)
 #   - VLLM_ASCEND_DISABLE_SYMM_RS=1           (disables P3-1 only)
 #   - VLLM_ASCEND_DISABLE_SYMM_FUSED_SHARED=1 (disables early S135 + P3-1 fused_shared)
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from dataclasses import dataclass
@@ -35,6 +39,9 @@ _MAX_SYMM_HIDDEN = 5120
 _MAX_SYMM_TOPK = 16
 _MAX_SYMM_EXPERTS = 512
 _MAX_SYMM_AG_DISP_PAIRS = 3072
+_L2_SECTOR_BYTES = 128
+_AG_DISP_DATA_OFFSET = 34816  # 2048 + 32768 (local meta cache)
+_RS_DATA_OFFSET = 2048
 
 _DISABLE_SYMM_COMM = os.environ.get("VLLM_ASCEND_DISABLE_SYMM_COMM", "0") == "1"
 _DISABLE_SYMM_AG = _DISABLE_SYMM_COMM or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_AG", "0") == "1"
@@ -46,16 +53,6 @@ _DISABLE_SYMM_FUSED_SHARED = (
     _DISABLE_SYMM_RS or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_FUSED_SHARED", "0") == "1"
 )
 
-_DIR = os.path.dirname(os.path.abspath(__file__))
-_AG_BIN = os.path.join(_DIR, "symm_pack_allgather_kernel.o")
-_AG_DISP_BIN = os.path.join(_DIR, "symm_ag_dispatch_kernel.o")
-_RS_BIN = os.path.join(_DIR, "symm_unpermute_rs_add_kernel.o")
-
-_AG_EXT: Any = None
-_AG_DISP_EXT: Any = None
-_RS_EXT: Any = None
-_EXT_LOAD_FAILED: bool = False
-_LOGGED_AG_HIT: bool = False
 _LOGGED_AG_DISP_HIT: bool = False
 _LOGGED_RS_HIT: bool = False
 _LOGGED_RS_FUSED_SHARED_HIT: bool = False
@@ -68,49 +65,77 @@ class SymmCommContext:
     max_m_pad: int
     hidden: int
     top_k: int
-    row_bytes: int
     handle: Any  # deep_gemm._C.SymmBuffer owner (process-lifetime lease)
-    ag_peer_ptrs: list[int]
+    ag_disp_peer_ptrs: list[int] | None
     rs_peer_ptrs: list[int]
-    ag_disp_peer_ptrs: list[int] | None = None
 
 
-def _load_extensions() -> tuple[Any, Any, Any] | None:
-    global _AG_EXT, _AG_DISP_EXT, _RS_EXT, _EXT_LOAD_FAILED
-    if _AG_EXT is not None and _RS_EXT is not None:
-        return _AG_EXT, _AG_DISP_EXT, _RS_EXT
-    if _EXT_LOAD_FAILED:
-        return None
+def _align_up(val: int, align: int) -> int:
+    return ((val + align - 1) // align) * align
+
+
+def _get_symm_ag_dispatch_buffer_bytes(
+    num_ranks: int,
+    max_m_pad: int,
+    hidden: int,
+    top_k: int,
+) -> int:
+    data_row_bytes = hidden + hidden // 32
+    data_row_stride = _align_up(data_row_bytes, _L2_SECTOR_BYTES)
+    rank_data_stride = _align_up(max_m_pad * data_row_stride, _L2_SECTOR_BYTES)
+    data_slot_bytes = num_ranks * rank_data_stride
+
+    max_meta_half_bytes = _align_up(max_m_pad * top_k * 4, 256)
+    rank_meta_stride = _align_up(max_meta_half_bytes * 2, _L2_SECTOR_BYTES)
+    meta_slot_bytes = num_ranks * rank_meta_stride
+
+    slot_bytes = meta_slot_bytes + data_slot_bytes
+    return _AG_DISP_DATA_OFFSET + 2 * slot_bytes
+
+
+def _get_symm_rs_buffer_bytes(
+    num_ranks: int,
+    max_m_pad: int,
+    hidden: int,
+) -> int:
+    slot_raw = max_m_pad * num_ranks * hidden * 2
+    slot_bytes = _align_up(slot_raw, _L2_SECTOR_BYTES)
+    return _RS_DATA_OFFSET + 2 * slot_bytes
+
+
+_CUSTOM_OP_LOAD_TRIED = False
+
+
+def _ensure_custom_op_loaded() -> None:
+    global _CUSTOM_OP_LOAD_TRIED
+    if _CUSTOM_OP_LOAD_TRIED or torch.compiler.is_compiling():
+        return
+    _CUSTOM_OP_LOAD_TRIED = True
     try:
-        from vllm_ascend.ops.fused_moe.symm_comm import (
-            _symm_pack_allgather_ext as ag_ext,
-            _symm_unpermute_rs_add_ext as rs_ext,
-        )
+        from vllm_ascend.utils import bootstrap_custom_op_env
 
-        ag_ext.load_kernel(_AG_BIN)
-        rs_ext.load_kernel(_RS_BIN)
-        ag_disp_ext: Any = None
-        if not _DISABLE_SYMM_AG_DISPATCH:
-            try:
-                from vllm_ascend.ops.fused_moe.symm_comm import (
-                    _symm_ag_dispatch_ext as _disp_ext,
-                )
+        bootstrap_custom_op_env()
+        importlib.import_module("vllm_ascend.vllm_ascend_C")
+    except Exception:
+        pass
 
-                _disp_ext.load_kernel(_AG_DISP_BIN)
-                ag_disp_ext = _disp_ext
-            except Exception as disp_exc:
-                logger.warning(
-                    "DSV4.1 symm_ag_dispatch disabled (falling back to symm_pack_allgather): %s",
-                    disp_exc,
-                )
-        _AG_EXT = ag_ext
-        _AG_DISP_EXT = ag_disp_ext
-        _RS_EXT = rs_ext
-        return _AG_EXT, _AG_DISP_EXT, _RS_EXT
-    except Exception as exc:
-        _EXT_LOAD_FAILED = True
-        logger.warning("DSV4.1 symm_comm disabled: failed to load Ascend C extensions: %s", exc)
-        return None
+
+def _has_ag_dispatch_op() -> bool:
+    ns = getattr(torch.ops, "_C_ascend", None)
+    if ns is not None and hasattr(ns, "npu_symm_ag_dispatch"):
+        return True
+    _ensure_custom_op_loaded()
+    ns = getattr(torch.ops, "_C_ascend", None)
+    return ns is not None and hasattr(ns, "npu_symm_ag_dispatch")
+
+
+def _has_rs_op() -> bool:
+    ns = getattr(torch.ops, "_C_ascend", None)
+    if ns is not None and hasattr(ns, "npu_symm_unpermute_rs_add"):
+        return True
+    _ensure_custom_op_loaded()
+    ns = getattr(torch.ops, "_C_ascend", None)
+    return ns is not None and hasattr(ns, "npu_symm_unpermute_rs_add")
 
 
 def _is_static_topology_eligible(
@@ -148,7 +173,7 @@ def ensure_symm_comm_initialized(
     Must be called during model construction (before ACLGraph capture) in
     lockstep across all DP ranks. Returns None on ineligible configs or errors.
     """
-    if _DISABLE_SYMM_AG and _DISABLE_SYMM_RS:
+    if _DISABLE_SYMM_AG_DISPATCH and _DISABLE_SYMM_RS:
         return None
     hidden = int(getattr(moe_config, "hidden_dim", 0))
     top_k = int(getattr(moe_config, "experts_per_token", 0))
@@ -169,11 +194,11 @@ def ensure_symm_comm_initialized(
     if key in cache:
         return cache[key]
 
-    exts = _load_extensions()
-    if exts is None:
+    has_ag_disp = (not _DISABLE_SYMM_AG_DISPATCH) and _has_ag_dispatch_op()
+    has_rs = (not _DISABLE_SYMM_RS) and _has_rs_op()
+    if not has_ag_disp and not has_rs:
         cache[key] = None
         return None
-    ag_ext, ag_disp_ext, rs_ext = exts
 
     try:
         from vllm_ascend.third_party.deep_gemm import _C as dg_C
@@ -191,17 +216,14 @@ def ensure_symm_comm_initialized(
             torch.npu.synchronize()
             dp_group._dsv41_symm_hccl_probed = True
 
-        ag_bytes = int(ag_ext.get_symm_ag_buffer_bytes(num_ranks, max_m_pad, hidden, top_k))
         ag_disp_bytes = (
-            int(ag_disp_ext.get_symm_ag_dispatch_buffer_bytes(num_ranks, max_m_pad, hidden, top_k))
-            if ag_disp_ext is not None
+            _get_symm_ag_dispatch_buffer_bytes(num_ranks, max_m_pad, hidden, top_k)
+            if has_ag_disp
             else 0
         )
-        ag_region_bytes = max(ag_bytes, ag_disp_bytes)
-        rs_bytes = int(rs_ext.get_symm_buffer_bytes(num_ranks, max_m_pad, hidden))
-        ag_aligned = ((ag_region_bytes + 4095) // 4096) * 4096
+        rs_bytes = _get_symm_rs_buffer_bytes(num_ranks, max_m_pad, hidden) if has_rs else 0
+        ag_aligned = _align_up(ag_disp_bytes, 4096)
         total_bytes = ag_aligned + rs_bytes
-        row_bytes = int(ag_ext.compute_row_bytes(hidden, top_k))
 
         hccl_comm_name = device_group._get_backend(torch.device("npu")).get_hccl_comm_name(rank_idx)
         handle = dg_C.SymmBuffer(rank_idx, num_ranks, hccl_comm_name, total_bytes)
@@ -215,17 +237,15 @@ def ensure_symm_comm_initialized(
             max_m_pad=max_m_pad,
             hidden=hidden,
             top_k=top_k,
-            row_bytes=row_bytes,
             handle=handle,
-            ag_peer_ptrs=base_ptrs,
+            ag_disp_peer_ptrs=base_ptrs if has_ag_disp else None,
             rs_peer_ptrs=[p + ag_aligned for p in base_ptrs],
-            ag_disp_peer_ptrs=base_ptrs if ag_disp_ext is not None else None,
         )
         cache[key] = ctx
         print(
             f"[SYMM_COMM] INITIALIZED rank={rank_idx}/{num_ranks} max_m_pad={max_m_pad} "
             f"H={hidden} K={top_k} total_mib={total_bytes / (1024 * 1024):.2f} "
-            f"ag_dispatch={ag_disp_ext is not None}",
+            f"ag_dispatch={has_ag_disp} rs={has_rs}",
             flush=True,
         )
         return ctx
@@ -256,18 +276,6 @@ def _lookup_symm_comm(
     return cache.get((max_m_pad, hidden_dim, top_k))
 
 
-def get_symm_comm_for_ag(
-    moe_config: Any,
-    *,
-    hidden_dim: int,
-    top_k: int,
-    m_pad: int,
-) -> SymmCommContext | None:
-    if _DISABLE_SYMM_AG or _AG_EXT is None:
-        return None
-    return _lookup_symm_comm(moe_config, hidden_dim=hidden_dim, top_k=top_k, m_pad=m_pad)
-
-
 def get_symm_comm_for_ag_dispatch(
     moe_config: Any,
     *,
@@ -276,12 +284,10 @@ def get_symm_comm_for_ag_dispatch(
     num_experts: int,
     m_pad: int,
 ) -> SymmCommContext | None:
-    if _DISABLE_SYMM_AG_DISPATCH or _AG_DISP_EXT is None:
-        return None
-    if num_experts <= 0 or num_experts > _MAX_SYMM_EXPERTS:
+    if _DISABLE_SYMM_AG_DISPATCH or num_experts <= 0 or num_experts > _MAX_SYMM_EXPERTS:
         return None
     ctx = _lookup_symm_comm(moe_config, hidden_dim=hidden_dim, top_k=top_k, m_pad=m_pad)
-    if ctx is None or ctx.ag_disp_peer_ptrs is None:
+    if ctx is None or ctx.ag_disp_peer_ptrs is None or not _has_ag_dispatch_op():
         return None
     if ctx.num_ranks * m_pad * top_k > _MAX_SYMM_AG_DISP_PAIRS:
         return None
@@ -289,7 +295,9 @@ def get_symm_comm_for_ag_dispatch(
 
 
 def is_symm_fused_shared_enabled() -> bool:
-    return not _DISABLE_SYMM_FUSED_SHARED and _RS_EXT is not None
+    if _DISABLE_SYMM_FUSED_SHARED or not is_dsv41_model():
+        return False
+    return _has_rs_op()
 
 
 def get_symm_comm_for_rs(
@@ -299,64 +307,12 @@ def get_symm_comm_for_rs(
     top_k: int,
     m_pad: int,
 ) -> SymmCommContext | None:
-    if _DISABLE_SYMM_RS or _RS_EXT is None:
+    if _DISABLE_SYMM_RS:
         return None
-    return _lookup_symm_comm(moe_config, hidden_dim=hidden_dim, top_k=top_k, m_pad=m_pad)
-
-
-def symm_pack_mxfp8_topk_allgather(
-    ctx: SymmCommContext,
-    hidden_states: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    m_pad: int,
-    *,
-    prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
-) -> torch.Tensor:
-    """Fused MXFP8+TopK pack + UBMEM P2P AllGather (P3-2)."""
-    global _LOGGED_AG_HIT
-    if prequantized_mx is not None:
-        x_fp8, x_sf = prequantized_mx
-    else:
-        x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
-            hidden_states,
-            dst_type=torch.float8_e4m3fn,
-            scale_alg=1,
-        )
-    if not x_fp8.is_contiguous():
-        x_fp8 = x_fp8.contiguous()
-    if not x_sf.is_contiguous():
-        x_sf = x_sf.contiguous()
-    if not topk_ids.is_contiguous():
-        topk_ids = topk_ids.contiguous()
-    if not topk_weights.is_contiguous():
-        topk_weights = topk_weights.contiguous()
-
-    packed_global = torch.empty(
-        (ctx.num_ranks * m_pad, ctx.row_bytes // 2),
-        dtype=torch.bfloat16,
-        device=hidden_states.device,
-    )
-    _AG_EXT.symm_pack_allgather(
-        x_fp8,
-        x_sf,
-        topk_ids,
-        topk_weights,
-        packed_global,
-        ctx.ag_peer_ptrs,
-        ctx.rank_idx,
-        ctx.num_ranks,
-        m_pad,
-        ctx.max_m_pad,
-    )
-    if not _LOGGED_AG_HIT:
-        _LOGGED_AG_HIT = True
-        print(
-            f"[SYMM_PACK_ALLGATHER] ENABLED rank={ctx.rank_idx}/{ctx.num_ranks} "
-            f"m_loc={hidden_states.shape[0]} m_pad={m_pad} H={ctx.hidden} K={ctx.top_k}",
-            flush=True,
-        )
-    return packed_global
+    ctx = _lookup_symm_comm(moe_config, hidden_dim=hidden_dim, top_k=top_k, m_pad=m_pad)
+    if ctx is None or not _has_rs_op():
+        return None
+    return ctx
 
 
 def symm_ag_dispatch(
@@ -389,31 +345,19 @@ def symm_ag_dispatch(
     if not topk_weights.is_contiguous():
         topk_weights = topk_weights.contiguous()
 
-    m_glob = ctx.num_ranks * m_pad
-    n = m_glob * ctx.top_k
-    device = hidden_states.device
-    sorted_x = torch.empty((n, ctx.hidden), dtype=torch.float8_e4m3fn, device=device)
-    dyn_scale = torch.empty((n, ctx.hidden // 32), dtype=torch.float8_e8m0fnu, device=device)
-    expanded_row_idx = torch.empty((n,), dtype=torch.int32, device=device)
-    expert_tokens = torch.empty((num_experts,), dtype=torch.int64, device=device)
-    topk_weights_bf16 = torch.empty((m_glob, ctx.top_k), dtype=torch.bfloat16, device=device)
-
-    _AG_DISP_EXT.symm_ag_dispatch(
-        x_fp8,
-        x_sf,
-        topk_ids,
-        topk_weights,
-        sorted_x,
-        dyn_scale,
-        expanded_row_idx,
-        expert_tokens,
-        topk_weights_bf16,
-        ctx.ag_disp_peer_ptrs,
-        ctx.rank_idx,
-        ctx.num_ranks,
-        m_pad,
-        num_experts,
-        ctx.max_m_pad,
+    sorted_x, dyn_scale, expanded_row_idx, expert_tokens, topk_weights_bf16 = (
+        torch.ops._C_ascend.npu_symm_ag_dispatch(
+            x_fp8,
+            x_sf,
+            topk_ids,
+            topk_weights,
+            ctx.ag_disp_peer_ptrs,
+            ctx.rank_idx,
+            ctx.num_ranks,
+            m_pad,
+            num_experts,
+            ctx.max_m_pad,
+        )
     )
     if not _LOGGED_AG_DISP_HIT:
         _LOGGED_AG_DISP_HIT = True
@@ -446,17 +390,16 @@ def symm_unpermute_reduce_scatter(
     if shared_out is not None and not shared_out.is_contiguous():
         shared_out = shared_out.contiguous()
 
-    output = torch.empty((m_loc, ctx.hidden), dtype=torch.bfloat16, device=permuted_tokens.device)
-    _RS_EXT.symm_unpermute_reduce_scatter_add(
+    output = torch.ops._C_ascend.npu_symm_unpermute_rs_add(
         permuted_tokens,
         sorted_indices,
         probs,
         shared_out,
-        output,
         ctx.rs_peer_ptrs,
         ctx.rank_idx,
         ctx.num_ranks,
         m_pad,
+        m_loc,
         ctx.max_m_pad,
     )
     fused_shared = shared_out is not None

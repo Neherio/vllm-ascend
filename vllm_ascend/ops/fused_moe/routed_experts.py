@@ -681,11 +681,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         )
         symm_ag_disp_cfg = None
         if use_packed_ag:
-            from vllm_ascend.ops.fused_moe.symm_comm import (
-                get_symm_comm_for_ag,
-                get_symm_comm_for_ag_dispatch,
-                symm_pack_mxfp8_topk_allgather,
-            )
+            from vllm_ascend.ops.fused_moe.symm_comm import get_symm_comm_for_ag_dispatch
             from vllm_ascend.ops.triton.moe_init_routing_triton import pack_mxfp8_topk
 
             assert precomputed_local_topk is not None
@@ -706,30 +702,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     prequantized_mx,
                 )
             else:
-                symm_ag_ctx = get_symm_comm_for_ag(
-                    self.moe_config,
-                    hidden_dim=orig_hidden_dim,
-                    top_k=local_topk_ids.shape[1],
-                    m_pad=_EXTRA_CTX.max_tokens_across_dp,
+                packed_local = pack_mxfp8_topk(
+                    hidden_states,
+                    local_topk_ids,
+                    local_topk_weights,
+                    _EXTRA_CTX.max_tokens_across_dp,
+                    prequantized_mx=prequantized_mx,
                 )
-                if symm_ag_ctx is not None:
-                    hidden_states = symm_pack_mxfp8_topk_allgather(
-                        symm_ag_ctx,
-                        hidden_states,
-                        local_topk_ids,
-                        local_topk_weights,
-                        _EXTRA_CTX.max_tokens_across_dp,
-                        prequantized_mx=prequantized_mx,
-                    )
-                else:
-                    packed_local = pack_mxfp8_topk(
-                        hidden_states,
-                        local_topk_ids,
-                        local_topk_weights,
-                        _EXTRA_CTX.max_tokens_across_dp,
-                        prequantized_mx=prequantized_mx,
-                    )
-                    hidden_states = self.moe_config.dp_group.all_gather(packed_local, 0)
+                hidden_states = self.moe_config.dp_group.all_gather(packed_local, 0)
             mc2_mask = None
             padded_hidden_states_shape = None
             pertoken_scale = None

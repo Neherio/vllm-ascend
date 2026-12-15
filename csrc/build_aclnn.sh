@@ -220,6 +220,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "k2q_csr"
         "qsa_union_inputs"
         "hisparse_resolve_residency"
+        "symm_ag_dispatch"
+        "symm_unpermute_rs_add"
+        "tp_moe_fused_mlp"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

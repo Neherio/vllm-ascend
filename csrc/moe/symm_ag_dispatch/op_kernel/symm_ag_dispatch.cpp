@@ -1,3 +1,15 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+#include "kernel_operator.h"
+#include "symm_ag_dispatch_tiling.h"
+
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
+#include <cstdint>
+#include <c_api/asc_simd.h>
+#include <utils/debug/asc_assert.h>
 // Standalone Ascend 950DT (dav-3510) AIV kernel for fused P3-2 + Unpack/Sort/Gather:
 // Fused MXFP8+TopK UBMEM P2P AllGather + SIMD Vectorized Stable Rank + 1-Read-K-Write Gather.
 //
@@ -9,9 +21,6 @@
 //   - expert_tokens    : [E]          int64 (per-expert token counts, group_list_type=1)
 //   - topk_weights_bf16: [M_glob, K]  uint16 (bfloat16 RNE from float32)
 
-#include <cstdint>
-#include <c_api/asc_simd.h>
-#include <utils/debug/asc_assert.h>
 
 namespace p3_ag_disp {
 
@@ -327,13 +336,57 @@ __simd_vf__ inline void vf_compute_pos_range(
 
 } // namespace p3_ag_disp
 
-extern "C" __global__ __vector__ void symm_ag_dispatch_kernel(p3_ag_disp::SymmAgDispatchArgs args) {
-    asc_init();
+#endif
+
+extern "C" __global__ __aicore__ void symm_ag_dispatch(
+    GM_ADDR x_fp8,
+    GM_ADDR x_sf,
+    GM_ADDR topk_ids,
+    GM_ADDR topk_weights,
+    GM_ADDR sorted_x,
+    GM_ADDR dyn_scale,
+    GM_ADDR expanded_row_idx,
+    GM_ADDR expert_tokens,
+    GM_ADDR topk_weights_bf16,
+    GM_ADDR workspace,
+    GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(SymmAgDispatchTilingData);
+    (void)workspace;
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
+
+    p3_ag_disp::SymmAgDispatchArgs args{};
+    auto* td = reinterpret_cast<__gm__ const SymmAgDispatchTilingData*>(tiling);
+    args.x_fp8 = reinterpret_cast<uint64_t>(x_fp8);
+    args.x_sf = reinterpret_cast<uint64_t>(x_sf);
+    args.topk_ids = reinterpret_cast<uint64_t>(topk_ids);
+    args.topk_weights = reinterpret_cast<uint64_t>(topk_weights);
+    args.sorted_x = reinterpret_cast<uint64_t>(sorted_x);
+    args.dyn_scale = reinterpret_cast<uint64_t>(dyn_scale);
+    args.expanded_row_idx = reinterpret_cast<uint64_t>(expanded_row_idx);
+    args.expert_tokens = reinterpret_cast<uint64_t>(expert_tokens);
+    args.topk_weights_bf16 = reinterpret_cast<uint64_t>(topk_weights_bf16);
+    args.rank_idx = td->rank_idx;
+    args.num_ranks = td->num_ranks;
+    args.m_pad = td->m_pad;
+    args.m_loc = td->m_loc;
+    args.hidden = td->hidden;
+    args.top_k = td->top_k;
+    args.num_experts = td->num_experts;
+    args.max_m_pad = td->max_m_pad;
+    args.ids_is_int64 = td->ids_is_int64;
+    args._pad = 0u;
+    for (uint32_t r = 0; r < args.num_ranks; ++r) {
+        args.peer_ptrs[r] = td->peer_ptrs[r];
+    }
+
+
 
     using namespace p3_ag_disp;
 
-    const uint32_t bid = block_idx;
-    const uint32_t nblocks = block_num;
+    const uint32_t bid = static_cast<uint32_t>(AscendC::GetBlockIdx());
+    const uint32_t nblocks = static_cast<uint32_t>(AscendC::GetBlockNum());
     const uint32_t rank_idx = args.rank_idx;
     const uint32_t num_ranks = args.num_ranks;
     const uint32_t m_pad = args.m_pad;
@@ -904,4 +957,6 @@ extern "C" __global__ __vector__ void symm_ag_dispatch_kernel(p3_ag_disp::SymmAg
 
         p3_ran = true;
     }
+
+#endif
 }

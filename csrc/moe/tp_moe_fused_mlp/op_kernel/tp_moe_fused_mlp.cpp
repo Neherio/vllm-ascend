@@ -1,11 +1,19 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ * Licensed under the Apache License, Version 2.0.
+ */
+
+#include "kernel_operator.h"
+#include "tp_moe_fused_mlp_tiling.h"
+
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
 #include <cstdint>
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
-#include <deep_gemm/ascend.hpp>
-
-using namespace deep_gemm;
+#include "vendor/deep_gemm/ascend.hpp"
 
 namespace tp_megamoe {
+using namespace deep_gemm;
 
 constexpr uint32_t kMaxExperts = 512;
 constexpr uint32_t kMaxActiveBlocks = 1024;
@@ -941,40 +949,99 @@ __aicore__ inline void aic_pipeline(
 
 } // namespace tp_megamoe
 
-#define DEFINE_TP_MOE_FUSED_MLP_KERNEL(NAME, HIDDEN, INTER)                                   \
-extern "C" __global__ __mix__(1, 2) void NAME(                                                \
-    __gm__ const float8_e4m3_t* x_data,                                                       \
-    __gm__ const int16_t* x_sf,                                                               \
-    __gm__ const int64_t* expert_tokens,                                                      \
-    __gm__ const uint8_t* w13_data,                                                           \
-    __gm__ const int16_t* w13_sf,                                                             \
-    __gm__ const uint8_t* w2_data,                                                            \
-    __gm__ const int16_t* w2_sf,                                                              \
-    __gm__ uint8_t* inter_fp8,                                                                \
-    __gm__ int16_t* inter_sf,                                                                 \
-    __gm__ uint64_t* meta_buf,                                                                \
-    __gm__ bfloat16_t* output,                                                                \
-    uint32_t num_experts,                                                                     \
-    float activation_clamp                                                                    \
-) {                                                                                           \
-    asc_init();                                                                               \
-    const uint32_t core_idx = static_cast<uint32_t>(block_idx);                               \
-    if ASCEND_IS_AIC {                                                                        \
-        tp_megamoe::aic_pipeline<HIDDEN, INTER>(                                              \
-            core_idx, x_data, x_sf, w13_sf, w2_sf, inter_fp8, inter_sf, meta_buf, output);    \
-    } else {                                                                                  \
-        const uint32_t subblock = static_cast<uint32_t>(asc_get_sub_block_id());              \
-        if (subblock == 0) {                                                                  \
-            tp_megamoe::aiv0_pipeline<HIDDEN, INTER>(                                         \
-                expert_tokens, num_experts, core_idx, w13_data, w2_data, meta_buf);           \
-        } else {                                                                              \
-            tp_megamoe::aiv1_pipeline<HIDDEN, INTER>(                                         \
-                expert_tokens, num_experts, core_idx, inter_fp8, inter_sf, meta_buf,          \
-                activation_clamp);                                                            \
-        }                                                                                     \
-    }                                                                                         \
+namespace tp_megamoe {
+
+template <uint32_t kHidden, uint32_t kInter>
+__aicore__ __forceinline__ void launch_tp_moe_fused_mlp(
+    GM_ADDR x,
+    GM_ADDR x_sf,
+    GM_ADDR expert_tokens,
+    GM_ADDR w13,
+    GM_ADDR w13_sf,
+    GM_ADDR w2,
+    GM_ADDR w2_sf,
+    GM_ADDR inter_fp8,
+    GM_ADDR inter_sf,
+    GM_ADDR meta_buf,
+    GM_ADDR output,
+    uint32_t num_experts,
+    float activation_clamp)
+{
+    asc_init();
+    uint32_t core_idx = static_cast<uint32_t>(AscendC::GetBlockIdx());
+    if ASCEND_IS_AIV {
+        core_idx >>= 1;
+    }
+    if ASCEND_IS_AIC {
+        aic_pipeline<kHidden, kInter>(
+            core_idx,
+            reinterpret_cast<__gm__ const float8_e4m3_t*>(x),
+            reinterpret_cast<__gm__ const int16_t*>(x_sf),
+            reinterpret_cast<__gm__ const int16_t*>(w13_sf),
+            reinterpret_cast<__gm__ const int16_t*>(w2_sf),
+            reinterpret_cast<__gm__ uint8_t*>(inter_fp8),
+            reinterpret_cast<__gm__ int16_t*>(inter_sf),
+            reinterpret_cast<__gm__ uint64_t*>(meta_buf),
+            reinterpret_cast<__gm__ bfloat16_t*>(output));
+    } else {
+        const uint32_t subblock = static_cast<uint32_t>(asc_get_sub_block_id());
+        if (subblock == 0) {
+            aiv0_pipeline<kHidden, kInter>(
+                reinterpret_cast<__gm__ const int64_t*>(expert_tokens),
+                num_experts,
+                core_idx,
+                reinterpret_cast<__gm__ const uint8_t*>(w13),
+                reinterpret_cast<__gm__ const uint8_t*>(w2),
+                reinterpret_cast<__gm__ uint64_t*>(meta_buf));
+        } else {
+            aiv1_pipeline<kHidden, kInter>(
+                reinterpret_cast<__gm__ const int64_t*>(expert_tokens),
+                num_experts,
+                core_idx,
+                reinterpret_cast<__gm__ uint8_t*>(inter_fp8),
+                reinterpret_cast<__gm__ int16_t*>(inter_sf),
+                reinterpret_cast<__gm__ uint64_t*>(meta_buf),
+                activation_clamp);
+        }
+    }
 }
 
-DEFINE_TP_MOE_FUSED_MLP_KERNEL(tp_moe_fused_mlp_h5120_i320, 5120, 320)
-DEFINE_TP_MOE_FUSED_MLP_KERNEL(tp_moe_fused_mlp_h5120_i288, 5120, 288)
+}  // namespace tp_megamoe
+#endif
 
+extern "C" __global__ __aicore__ void tp_moe_fused_mlp(
+    GM_ADDR x,
+    GM_ADDR x_sf,
+    GM_ADDR expert_tokens,
+    GM_ADDR w13,
+    GM_ADDR w13_sf,
+    GM_ADDR w2,
+    GM_ADDR w2_sf,
+    GM_ADDR inter_fp8,
+    GM_ADDR inter_sf,
+    GM_ADDR meta_buf,
+    GM_ADDR output,
+    GM_ADDR workspace,
+    GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(TpMoeFusedMlpTilingData);
+    (void)workspace;
+    if (TILING_KEY_IS(0)) {
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
+        auto* td = reinterpret_cast<__gm__ const TpMoeFusedMlpTilingData*>(tiling);
+        tp_megamoe::launch_tp_moe_fused_mlp<5120, 288>(
+            x, x_sf, expert_tokens, w13, w13_sf, w2, w2_sf,
+            inter_fp8, inter_sf, meta_buf, output,
+            td->num_experts, td->activation_clamp);
+#endif
+    } else if (TILING_KEY_IS(1)) {
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
+        auto* td = reinterpret_cast<__gm__ const TpMoeFusedMlpTilingData*>(tiling);
+        tp_megamoe::launch_tp_moe_fused_mlp<5120, 320>(
+            x, x_sf, expert_tokens, w13, w13_sf, w2, w2_sf,
+            inter_fp8, inter_sf, meta_buf, output,
+            td->num_experts, td->activation_clamp);
+#endif
+    }
+}

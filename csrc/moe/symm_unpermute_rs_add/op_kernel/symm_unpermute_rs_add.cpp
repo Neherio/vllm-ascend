@@ -1,65 +1,32 @@
-// Standalone Ascend 950DT (dav-3510) AIV kernel for P3-1:
-// Fused Unpermute + UBMEM P2P ReduceScatter + Optional Shared Add.
-//
-// Design highlights:
-// - Pure __vector__ kernel launched across all 64 AIVs on Ascend 950DT.
-// - Zero host-scalar epoch: self-incrementing device-side uint64_t epoch + ping-pong
-//   2-slot double buffer (slot = epoch & 1), 100% compatible with ACLGraph capture &
-//   arbitrary consecutive replays without host intervention.
-// - Cache coherency: remote pushes use NOTALLOC_CLEAN + DSB_DDR; remote flags use
-//   asc_store_dev + DSB_DDR to isolated 128B L2 sectors; polling uses asc_load_dev;
-//   local partial reads use NOTALLOC_DROP to guarantee zero stale L2 lines.
-// - Local intra-NPU barriers use asc_sync_inter_arrive(PIPE_MTE3/PIPE_MTE2) +
-//   asc_sync_inter_wait (avoiding PIPE_S on arrive, which is a no-op on dav-3510 AIV).
+#include "kernel_operator.h"
+#include "symm_unpermute_rs_add_tiling.h"
 
-#include <cstdint>
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
 #include <c_api/asc_simd.h>
 #include <utils/debug/asc_assert.h>
 
-namespace p3_symm {
+namespace p3_symm_aclnn {
 
 static constexpr uint32_t kNumMaxRanks = 8;
 static constexpr uint32_t kMaxTopK = 16;
 static constexpr uint32_t kMaxTileH = 5120;
-static constexpr uint32_t kVecBF16 = 128;        // 256B vector register / 2B
+static constexpr uint32_t kVecBF16 = 128;
 static constexpr uint32_t kL2SectorBytes = 128;
-static constexpr uint64_t kEpochOffset = 0;      // [0, 128)
-static constexpr uint64_t kFlagsOffset = 128;    // [128, 128 + 8 * 128)
-static constexpr uint64_t kDataOffset = 2048;    // 2KB aligned (multiple of 128B)
+static constexpr uint64_t kEpochOffset = 0;
+static constexpr uint64_t kFlagsOffset = 128;
+static constexpr uint64_t kDataOffset = 2048;
 
-// Fixed UB offsets (256B aligned, total <= 192KB < 248KB usable UB on Ascend 950DT)
-static constexpr uint32_t kUbInOffset = 0;                 // up to 16 * 5120 * 2 = 163,840 B
-static constexpr uint32_t kUbOutOffset = 163840;           // 5120 * 2 = 10,240 B
-static constexpr uint32_t kUbWeightsOffset = 174080;       // 16 * 4 = 64 B
+static constexpr uint32_t kUbInOffset = 0;
+static constexpr uint32_t kUbOutOffset = 163840;
+static constexpr uint32_t kUbWeightsOffset = 174080;
 
-// 60 seconds timeout at ~1 GHz system cycle counter (same guard as deep_gemm mega_moe)
 static constexpr uint64_t kTimeoutCycles = 60ull * 1000000000ull;
-
-struct alignas(8) SymmUnpermuteRsAddArgs {
-    uint64_t permuted_tokens;             // __gm__ const bfloat16_t* [M_global * K, H]
-    uint64_t sorted_indices;              // __gm__ const int32_t*    [M_global * K]
-    uint64_t probs;                       // __gm__ const bfloat16_t* [M_global, K]
-    uint64_t shared_out;                  // __gm__ const bfloat16_t* [M_loc, H] or 0
-    uint64_t output;                      // __gm__ bfloat16_t*       [M_loc, H]
-    uint64_t peer_ptrs[kNumMaxRanks];     // UBMEM virtual base addresses per rank
-    uint32_t rank_idx;                    // [0, num_ranks)
-    uint32_t num_ranks;                   // [1, 8]
-    uint32_t m_pad;                       // padded tokens per rank (M_global = num_ranks * m_pad)
-    uint32_t m_loc;                       // actual local tokens on this rank (0 <= m_loc <= m_pad)
-    uint32_t hidden;                      // H (multiple of 128, <= 5120)
-    uint32_t top_k;                       // K (1 <= K <= 16)
-    uint32_t max_m_pad;                   // capacity per rank in SymmBuffer
-    uint32_t _pad;
-};
-static_assert(sizeof(SymmUnpermuteRsAddArgs) == 136, "Args ABI size mismatch");
 
 __aicore__ __forceinline__ void backoff(uint64_t cycles = 64ull) {
     const uint64_t until = static_cast<uint64_t>(asc_get_system_cycle()) + cycles;
     while (static_cast<uint64_t>(asc_get_system_cycle()) < until) {}
 }
 
-// Weighted FP32 accumulation of `top_k` BF16 rows of length `tile_h` (multiple of 128).
-// Computes sum_{k=0..top_k-1} (float(inputs[k, :]) * weights[k]), rounded to BF16 (RN).
 __simd_vf__ inline void vf_weighted_unpermute(
     __ubuf__ bfloat16_t* inputs,
     __ubuf__ float* weights,
@@ -82,7 +49,6 @@ __simd_vf__ inline void vf_weighted_unpermute(
             vector_bfloat16_t val_bf16;
             vector_float val0, val1;
             asc_loadalign_postupdate(val_bf16, in_ptr, tile_h);
-            // Exact BF16 -> FP32 widen via zero low-halfword interleave
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(val0),
                       reinterpret_cast<vector_bfloat16_t&>(val1),
                       zero_bf16, val_bf16);
@@ -105,8 +71,6 @@ __simd_vf__ inline void vf_weighted_unpermute(
     }
 }
 
-// FP32 reduction across `num_inputs` BF16 rows of length `tile_h` (multiple of 128).
-// Used for summing `num_ranks` peer partials + optional `shared_out` row.
 __simd_vf__ inline void vf_reduce_sum(
     __ubuf__ bfloat16_t* inputs,
     __ubuf__ bfloat16_t* output,
@@ -148,14 +112,11 @@ __simd_vf__ inline void vf_reduce_sum(
 }
 
 __aicore__ __forceinline__ uint32_t choose_h_tiles(uint32_t num_rows, uint32_t hidden, uint32_t num_cores) {
-    // Choose a divisor of (hidden / 128) so each tile is a multiple of 128 elements (256B)
-    // and total tasks (num_rows * tiles) keeps as many AIVs busy as possible in 1 wave.
     const uint32_t vec_blocks = hidden / kVecBF16;
-    if (num_rows == 0 || vec_blocks == 0)
+    if (num_rows == 0 || vec_blocks == 0) {
         return 1;
+    }
     uint32_t best = 1;
-    // Scan candidate tile counts up to vec_blocks preferring the largest divisor
-    // where num_rows * d <= num_cores (single wave).
     for (uint32_t d = 1; d <= vec_blocks; ++d) {
         if (vec_blocks % d == 0) {
             if (num_rows * d <= num_cores) {
@@ -166,28 +127,45 @@ __aicore__ __forceinline__ uint32_t choose_h_tiles(uint32_t num_rows, uint32_t h
     return best;
 }
 
-} // namespace p3_symm
+} // namespace p3_symm_aclnn
+#endif
 
-extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::SymmUnpermuteRsAddArgs args) {
-    asc_init();
+extern "C" __global__ __aicore__ void symm_unpermute_rs_add(
+    GM_ADDR permuted_tokens,
+    GM_ADDR sorted_indices,
+    GM_ADDR probs,
+    GM_ADDR shared_out,
+    GM_ADDR output,
+    GM_ADDR workspace,
+    GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(SymmUnpermuteRsAddTilingData);
+    (void)workspace;
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510)
+    using namespace p3_symm_aclnn;
 
-    using namespace p3_symm;
+    auto* td = reinterpret_cast<__gm__ const SymmUnpermuteRsAddTilingData*>(tiling);
+    const uint32_t bid = static_cast<uint32_t>(AscendC::GetBlockIdx());
+    const uint32_t nblocks = static_cast<uint32_t>(AscendC::GetBlockNum());
+    const uint32_t rank_idx = td->rank_idx;
+    const uint32_t num_ranks = td->num_ranks;
+    const uint32_t m_pad = td->m_pad;
+    const uint32_t m_loc = td->m_loc;
+    const uint32_t hidden = td->hidden;
+    const uint32_t top_k = td->top_k;
+    const uint32_t max_m_pad = td->max_m_pad;
+    const uint32_t has_shared_flag = td->has_shared_out;
+    uint64_t peer_ptrs[kNumMaxRanks];
+    for (uint32_t r = 0; r < num_ranks; ++r) {
+        peer_ptrs[r] = td->peer_ptrs[r];
+    }
 
-    const uint32_t bid = block_idx;
-    const uint32_t nblocks = block_num;
-    const uint32_t rank_idx = args.rank_idx;
-    const uint32_t num_ranks = args.num_ranks;
-    const uint32_t m_pad = args.m_pad;
-    const uint32_t m_loc = args.m_loc;
-    const uint32_t hidden = args.hidden;
-    const uint32_t top_k = args.top_k;
     const uint32_t m_global = num_ranks * m_pad;
-
-    const uint64_t local_base = args.peer_ptrs[rank_idx];
-    const uint64_t slot_elems = static_cast<uint64_t>(args.max_m_pad) * num_ranks * hidden;
+    const uint64_t local_base = peer_ptrs[rank_idx];
+    const uint64_t slot_elems = static_cast<uint64_t>(max_m_pad) * num_ranks * hidden;
     const uint64_t slot_bytes = ((slot_elems * sizeof(bfloat16_t) + kL2SectorBytes - 1) / kL2SectorBytes) * kL2SectorBytes;
 
-    // Every AIV reads the same current epoch BEFORE any core updates it in Phase 2.
     auto* local_epoch_ptr = reinterpret_cast<__gm__ uint64_t*>(local_base + kEpochOffset);
     const uint64_t epoch = asc_load_dev(local_epoch_ptr) + 1ull;
     const uint32_t slot = static_cast<uint32_t>(epoch & 1ull);
@@ -197,13 +175,10 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
     auto* ub_out = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbOutOffset);
     auto* ub_weights = reinterpret_cast<__ubuf__ float*>(kUbWeightsOffset);
 
-    auto* permuted_gm = reinterpret_cast<__gm__ bfloat16_t*>(args.permuted_tokens);
-    auto* indices_gm = reinterpret_cast<__gm__ int32_t*>(args.sorted_indices);
-    auto* probs_u16_gm = reinterpret_cast<__gm__ uint16_t*>(args.probs);
+    auto* permuted_gm = reinterpret_cast<__gm__ bfloat16_t*>(permuted_tokens);
+    auto* indices_gm = reinterpret_cast<__gm__ int32_t*>(sorted_indices);
+    auto* probs_u16_gm = reinterpret_cast<__gm__ uint16_t*>(probs);
 
-    // =========================================================================
-    // Phase 1: Unpermute + Direct UBMEM Push (all M_global tokens)
-    // =========================================================================
     const uint32_t p1_h_tiles = choose_h_tiles(m_global, hidden, nblocks);
     const uint32_t p1_tile_h = hidden / p1_h_tiles;
     const uint32_t p1_total_tasks = m_global * p1_h_tiles;
@@ -211,7 +186,6 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
     bool p1_ran = false;
     for (uint32_t task = bid; task < p1_total_tasks; task += nblocks) {
         if (p1_ran) {
-            // Ensure previous iteration finished reading ub_in and pushing ub_out
             asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
             asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
@@ -225,7 +199,6 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
         const uint32_t col_base = h_idx * p1_tile_h;
         const uint32_t base_k = m * top_k;
 
-        // Issue K GM->UB row loads + stage FP32 weights into ub_weights
         for (uint32_t k = 0; k < top_k; ++k) {
             const int32_t src_row = asc_load_dev(indices_gm + base_k + k);
             const uint16_t w_bf16 = asc_load_dev(probs_u16_gm + base_k + k);
@@ -235,12 +208,12 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
             asc_copy_gm2ub_align(
                 ub_in + static_cast<uint64_t>(k) * p1_tile_h,
                 permuted_gm + static_cast<uint64_t>(src_row) * hidden + col_base,
-                /*burst_num=*/1,
-                /*burst_len=*/p1_tile_h * sizeof(bfloat16_t),
-                /*left_pad=*/0, /*right_pad=*/0, /*enable_const_pad=*/false,
+                1,
+                p1_tile_h * sizeof(bfloat16_t),
+                0, 0, false,
                 asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                /*src_stride_bytes=*/p1_tile_h * sizeof(bfloat16_t),
-                /*dst_stride_bytes=*/p1_tile_h * sizeof(bfloat16_t));
+                p1_tile_h * sizeof(bfloat16_t),
+                p1_tile_h * sizeof(bfloat16_t));
         }
 
         asc_sync_data_barrier(DSB_UB);
@@ -254,44 +227,37 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
 
-        // Push unpermuted partial directly to destination rank's SymmBuffer[slot][local_m][self_rank]
         const uint32_t dst_rank = m / m_pad;
         const uint32_t local_m = m % m_pad;
-        const uint64_t dst_addr = args.peer_ptrs[dst_rank] + slot_data_offset +
+        const uint64_t dst_addr = peer_ptrs[dst_rank] + slot_data_offset +
             (static_cast<uint64_t>(local_m * num_ranks + rank_idx) * hidden + col_base) * sizeof(bfloat16_t);
         auto* dst_gm = reinterpret_cast<__gm__ bfloat16_t*>(dst_addr);
 
         asc_copy_ub2gm_align(
             dst_gm,
             ub_out,
-            /*burst_num=*/1,
-            /*burst_len=*/p1_tile_h * sizeof(bfloat16_t),
+            1,
+            p1_tile_h * sizeof(bfloat16_t),
             asc_store_l2_cache_mode::NOTALLOC_CLEAN,
-            /*dst_stride_bytes=*/p1_tile_h * sizeof(bfloat16_t),
-            /*src_stride_bytes=*/p1_tile_h * sizeof(bfloat16_t));
+            p1_tile_h * sizeof(bfloat16_t),
+            p1_tile_h * sizeof(bfloat16_t));
 
         p1_ran = true;
     }
 
-    // =========================================================================
-    // Phase 2: Local Barrier -> Remote Epoch Publish -> Peer Arrival Poll -> Barrier
-    // =========================================================================
-    // Drain Phase 1 MTE3 stores to remote DDR before arriving at inter-core barrier 0.
     asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
     asc_sync_data_barrier(DSB_DDR);
     asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
 
-    // All launched AIVs must participate unconditionally in inter-core barrier 0.
     asc_sync_inter_arrive(PIPE_MTE3, 0);
     asc_sync_inter_wait(PIPE_S, 0);
 
-    // AIVs 0..num_ranks-1 publish epoch to each peer and wait for each peer's epoch.
     if (bid < num_ranks) {
         const uint32_t peer = (rank_idx + bid) % num_ranks;
         auto* remote_flag_ptr = reinterpret_cast<__gm__ uint64_t*>(
-            args.peer_ptrs[peer] + kFlagsOffset + static_cast<uint64_t>(rank_idx) * kL2SectorBytes);
+            peer_ptrs[peer] + kFlagsOffset + static_cast<uint64_t>(rank_idx) * kL2SectorBytes);
         asc_store_dev(remote_flag_ptr, epoch);
         asc_sync_data_barrier(DSB_DDR);
 
@@ -300,30 +266,22 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
         const uint64_t start_cycle = static_cast<uint64_t>(asc_get_system_cycle());
         while (asc_load_dev(local_flag_ptr) < epoch) {
             if (static_cast<uint64_t>(asc_get_system_cycle()) - start_cycle >= kTimeoutCycles) {
-                __asc_aicore::printf(
-                    "symm_unpermute_rs_add peer timeout: rank=%u peer=%u expected_epoch=%llu got=%llu\n",
-                    rank_idx, peer, epoch, asc_load_dev(local_flag_ptr));
                 trap();
             }
             backoff();
         }
     }
 
-    // Core 0 commits the new local epoch for the next kernel launch (after all cores already read it).
     if (bid == 0) {
         asc_store_dev(local_epoch_ptr, epoch);
         asc_sync_data_barrier(DSB_DDR);
     }
 
-    // Gate Phase 3 MTE2 loads behind completion of peer polling and local_epoch update.
     asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
     asc_sync_inter_arrive(PIPE_MTE2, 1);
     asc_sync_inter_wait(PIPE_MTE2, 1);
 
-    // =========================================================================
-    // Phase 3: Local Reduce across num_ranks partials + Optional Shared Add
-    // =========================================================================
     if (m_loc == 0) {
         return;
     }
@@ -331,12 +289,12 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
     const uint32_t p3_h_tiles = choose_h_tiles(m_loc, hidden, nblocks);
     const uint32_t p3_tile_h = hidden / p3_h_tiles;
     const uint32_t p3_total_tasks = m_loc * p3_h_tiles;
-    const bool has_shared = (args.shared_out != 0);
+    const bool has_shared = (has_shared_flag != 0u) && (shared_out != nullptr);
     const uint32_t num_inputs = num_ranks + (has_shared ? 1u : 0u);
 
     auto* local_slot_gm = reinterpret_cast<__gm__ bfloat16_t*>(local_base + slot_data_offset);
-    auto* shared_gm = reinterpret_cast<__gm__ bfloat16_t*>(args.shared_out);
-    auto* output_gm = reinterpret_cast<__gm__ bfloat16_t*>(args.output);
+    auto* shared_gm = reinterpret_cast<__gm__ bfloat16_t*>(shared_out);
+    auto* output_gm = reinterpret_cast<__gm__ bfloat16_t*>(output);
 
     bool p3_ran = false;
     for (uint32_t task = bid; task < p3_total_tasks; task += nblocks) {
@@ -351,28 +309,26 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
         const uint32_t h_idx = task % p3_h_tiles;
         const uint32_t col_base = h_idx * p3_tile_h;
 
-        // Single 2D DMA loads all `num_ranks` peer partials for (local_m, col_base)
-        // with NOTALLOC_DROP to bypass any stale L2 lines from earlier epochs.
         asc_copy_gm2ub_align(
             ub_in,
             local_slot_gm + static_cast<uint64_t>(local_m * num_ranks) * hidden + col_base,
-            /*burst_num=*/num_ranks,
-            /*burst_len=*/p3_tile_h * sizeof(bfloat16_t),
-            /*left_pad=*/0, /*right_pad=*/0, /*enable_const_pad=*/false,
+            num_ranks,
+            p3_tile_h * sizeof(bfloat16_t),
+            0, 0, false,
             asc_load_l2_cache_mode::NOTALLOC_DROP,
-            /*src_stride_bytes=*/static_cast<uint64_t>(hidden) * sizeof(bfloat16_t),
-            /*dst_stride_bytes=*/static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t));
+            static_cast<uint64_t>(hidden) * sizeof(bfloat16_t),
+            static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t));
 
         if (has_shared) {
             asc_copy_gm2ub_align(
                 ub_in + static_cast<uint64_t>(num_ranks) * p3_tile_h,
                 shared_gm + static_cast<uint64_t>(local_m) * hidden + col_base,
-                /*burst_num=*/1,
-                /*burst_len=*/p3_tile_h * sizeof(bfloat16_t),
-                /*left_pad=*/0, /*right_pad=*/0, /*enable_const_pad=*/false,
+                1,
+                p3_tile_h * sizeof(bfloat16_t),
+                0, 0, false,
                 asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                /*src_stride_bytes=*/static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t),
-                /*dst_stride_bytes=*/static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t));
+                static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t),
+                static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t));
         }
 
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -386,12 +342,13 @@ extern "C" __global__ __vector__ void symm_unpermute_rs_add_kernel(p3_symm::Symm
         asc_copy_ub2gm_align(
             output_gm + static_cast<uint64_t>(local_m) * hidden + col_base,
             ub_out,
-            /*burst_num=*/1,
-            /*burst_len=*/p3_tile_h * sizeof(bfloat16_t),
+            1,
+            p3_tile_h * sizeof(bfloat16_t),
             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-            /*dst_stride_bytes=*/static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t),
-            /*src_stride_bytes=*/static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t));
+            static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t),
+            static_cast<uint64_t>(p3_tile_h) * sizeof(bfloat16_t));
 
         p3_ran = true;
     }
+#endif
 }

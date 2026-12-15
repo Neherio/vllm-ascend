@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 from typing import Any
 
@@ -15,13 +16,26 @@ import torch_npu
 from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
 from vllm_ascend.quantization.quant_type import QuantType
 
-_DIR = os.path.dirname(os.path.abspath(__file__))
-_BIN_PATH = os.path.join(_DIR, "tp_moe_fused_mlp_kernel.o")
+_CUSTOM_OP_LOAD_TRIED = False
 
-try:
-    from . import _tp_moe_fused_mlp_ext as _EXT
-except Exception:
-    _EXT = None
+
+def _has_tp_fused_mlp_op() -> bool:
+    global _CUSTOM_OP_LOAD_TRIED
+    ns = getattr(torch.ops, "_C_ascend", None)
+    if ns is not None and hasattr(ns, "npu_tp_moe_fused_mlp"):
+        return True
+    if not _CUSTOM_OP_LOAD_TRIED and not torch.compiler.is_compiling():
+        _CUSTOM_OP_LOAD_TRIED = True
+        try:
+            from vllm_ascend.utils import bootstrap_custom_op_env
+
+            bootstrap_custom_op_env()
+            importlib.import_module("vllm_ascend.vllm_ascend_C")
+        except Exception:
+            return False
+        ns = getattr(torch.ops, "_C_ascend", None)
+        return ns is not None and hasattr(ns, "npu_tp_moe_fused_mlp")
+    return False
 
 _SUPPORTED_HIDDEN = 5120
 _SUPPORTED_INTER = (288, 320)
@@ -42,9 +56,9 @@ _LOGGED_RUN: set[tuple[int, int, str]] = set()
 def is_tp_fused_mlp_enabled() -> bool:
     if os.environ.get("VLLM_ASCEND_DISABLE_TP_FUSED_MLP", "0") == "1":
         return False
-    if _EXT is None or not os.path.exists(_BIN_PATH):
+    if not is_dsv41_model():
         return False
-    return is_dsv41_model()
+    return _has_tp_fused_mlp_op()
 
 
 def _check_vllm_config_eligible() -> bool:
@@ -358,14 +372,11 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
     w2_sf = layer.w2_weight_scale.data
 
     inter_fp8, inter_sf, meta_buf = _ensure_workspace(device)
-    output = torch.empty((N, H), dtype=torch.bfloat16, device=device)
-    launch = _EXT.launch_i288 if I == 288 else _EXT.launch_i320
 
     # Fast single-shot path (Decode & small/medium batches): zero host sync, 100% ACLGraph-safe.
     # Upper bound on ActiveBlocks for any routing distribution is E + (N - 1) // BLOCK_M.
     if (E + (N - 1) // _BLOCK_M) <= _MAX_ACTIVE_BLOCKS and N <= _MAX_SINGLE_ROW_START:
-        launch(
-            _BIN_PATH,
+        output = torch.ops._C_ascend.npu_tp_moe_fused_mlp(
             x,
             x_sf_i16,
             counts,
@@ -376,8 +387,6 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
             inter_fp8,
             inter_sf,
             meta_buf,
-            output,
-            E,
             clamp_val,
         )
         key = (E, I, "single")
@@ -390,9 +399,10 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
         return output
 
     # Chunked Eager Prefill path: splits arbitrary large N into contiguous expert/row
-    # chunks with <= 512 ActiveBlocks and <= 65535 rows, reusing the same kernel & workspace.
+    # chunks within _MAX_ACTIVE_BLOCKS and _MAX_SINGLE_ROW_START, reusing the same op & workspace.
+    output = torch.empty((N, H), dtype=torch.bfloat16, device=device)
     counts_cpu = counts.cpu().tolist()
-    max_single_expert_rows = _MAX_ACTIVE_BLOCKS * _BLOCK_M  # 16384
+    max_single_expert_rows = _MAX_ACTIVE_BLOCKS * _BLOCK_M
     row_off = 0
     e_idx = 0
     while e_idx < E:
@@ -401,13 +411,11 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
             e_idx += 1
             continue
         if c0 > max_single_expert_rows:
-            # Rare single expert with > 16384 rows: sub-chunk rows for this expert.
             rem = c0
             while rem > 0:
                 sub = min(rem, max_single_expert_rows)
                 sub_counts = torch.tensor([sub], dtype=torch.int64, device=device)
-                launch(
-                    _BIN_PATH,
+                out_sub = torch.ops._C_ascend.npu_tp_moe_fused_mlp(
                     x[row_off : row_off + sub],
                     x_sf_i16[row_off : row_off + sub],
                     sub_counts,
@@ -418,10 +426,9 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
                     inter_fp8,
                     inter_sf,
                     meta_buf,
-                    output[row_off : row_off + sub],
-                    1,
                     clamp_val,
                 )
+                output[row_off : row_off + sub].copy_(out_sub)
                 row_off += sub
                 rem -= sub
             e_idx += 1
@@ -445,8 +452,7 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
 
         if chunk_rows > 0:
             e_end = e_idx
-            launch(
-                _BIN_PATH,
+            out_chunk = torch.ops._C_ascend.npu_tp_moe_fused_mlp(
                 x[row_off : row_off + chunk_rows],
                 x_sf_i16[row_off : row_off + chunk_rows],
                 counts[e_start:e_end],
@@ -457,10 +463,9 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
                 inter_fp8,
                 inter_sf,
                 meta_buf,
-                output[row_off : row_off + chunk_rows],
-                e_end - e_start,
                 clamp_val,
             )
+            output[row_off : row_off + chunk_rows].copy_(out_chunk)
             row_off += chunk_rows
 
     key = (E, I, "chunked")
