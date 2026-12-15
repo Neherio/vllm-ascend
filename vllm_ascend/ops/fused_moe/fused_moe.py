@@ -675,7 +675,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         *,
         use_packed_mxfp8_allgather: bool = False,
-        reuse_shared_quant: bool = True,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
@@ -698,7 +697,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             prepared_execution = self._prepare_shared_for_router_overlap(
                 prepared_shared_input,
                 shared_input_ready,
-                record_quant_ready=reuse_shared_quant,
+                record_quant_ready=True,
             )
             assert self.gate is not None and self.routed_experts.router is not None
             router = self.routed_experts.router
@@ -885,17 +884,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     in_profile_run=_EXTRA_CTX.in_profile_run,
                 )
             )
-            use_symm_ag_fused_quant = False
-            if use_packed_ag and prequantized_mx is None and hidden_states.dtype == torch.bfloat16:
-                from vllm_ascend.ops.fused_moe.symm_comm import can_use_symm_ag_fused_quant
-
-                use_symm_ag_fused_quant = can_use_symm_ag_fused_quant(
-                    self.moe_config,
-                    hidden_dim=hidden_states.shape[-1],
-                    top_k=self.moe_config.experts_per_token,
-                    num_experts=self.moe_config.num_local_experts,
-                    m_pad=_EXTRA_CTX.max_tokens_across_dp,
-                )
             (
                 router_logits,
                 shared_input_ready,
@@ -908,7 +896,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 shared_hidden_states,
                 router_logits,
                 use_packed_mxfp8_allgather=use_packed_ag,
-                reuse_shared_quant=not use_symm_ag_fused_quant,
                 input_ids=input_ids,
             )
             early_shared_cb = None

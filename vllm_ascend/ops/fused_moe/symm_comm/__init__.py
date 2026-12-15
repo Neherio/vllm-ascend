@@ -11,7 +11,6 @@
 #   - VLLM_ASCEND_DISABLE_SYMM_COMM=1         (disables all P3 kernels)
 #   - VLLM_ASCEND_DISABLE_SYMM_AG=1           (disables P3-2 both fused and legacy)
 #   - VLLM_ASCEND_DISABLE_SYMM_AG_DISPATCH=1  (disables fused symm_ag_dispatch, falls back to P3-2+Triton)
-#   - VLLM_ASCEND_ENABLE_SYMM_AG_FUSED_QUANT=1  (opt-in: enables fused bf16->MXFP8 quant inside symm_ag_dispatch; default OFF)
 #   - VLLM_ASCEND_DISABLE_SYMM_RS=1           (disables P3-1 only)
 #   - VLLM_ASCEND_DISABLE_SYMM_FUSED_SHARED=1 (disables early S135 + P3-1 fused_shared)
 
@@ -42,12 +41,6 @@ _DISABLE_SYMM_AG = _DISABLE_SYMM_COMM or os.environ.get("VLLM_ASCEND_DISABLE_SYM
 _DISABLE_SYMM_AG_DISPATCH = (
     _DISABLE_SYMM_AG or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_AG_DISPATCH", "0") == "1"
 )
-_ENABLE_SYMM_AG_FUSED_QUANT = (
-    not _DISABLE_SYMM_AG_DISPATCH
-    and os.environ.get("VLLM_ASCEND_ENABLE_SYMM_AG_FUSED_QUANT", "0") == "1"
-    and os.environ.get("VLLM_ASCEND_DISABLE_SYMM_AG_FUSED_QUANT", "0") != "1"
-)
-_DISABLE_SYMM_AG_FUSED_QUANT = not _ENABLE_SYMM_AG_FUSED_QUANT
 _DISABLE_SYMM_RS = _DISABLE_SYMM_COMM or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_RS", "0") == "1"
 _DISABLE_SYMM_FUSED_SHARED = (
     _DISABLE_SYMM_RS or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_FUSED_SHARED", "0") == "1"
@@ -64,7 +57,6 @@ _RS_EXT: Any = None
 _EXT_LOAD_FAILED: bool = False
 _LOGGED_AG_HIT: bool = False
 _LOGGED_AG_DISP_HIT: bool = False
-_LOGGED_AG_DISP_BF16_HIT: bool = False
 _LOGGED_RS_HIT: bool = False
 _LOGGED_RS_FUSED_SHARED_HIT: bool = False
 
@@ -367,32 +359,6 @@ def symm_pack_mxfp8_topk_allgather(
     return packed_global
 
 
-def is_symm_ag_fused_quant_enabled() -> bool:
-    return not _DISABLE_SYMM_AG_FUSED_QUANT
-
-
-def can_use_symm_ag_fused_quant(
-    moe_config: Any,
-    *,
-    hidden_dim: int,
-    top_k: int,
-    num_experts: int,
-    m_pad: int,
-) -> bool:
-    if _DISABLE_SYMM_AG_FUSED_QUANT or (hidden_dim % 1024) != 0:
-        return False
-    return (
-        get_symm_comm_for_ag_dispatch(
-            moe_config,
-            hidden_dim=hidden_dim,
-            top_k=top_k,
-            num_experts=num_experts,
-            m_pad=m_pad,
-        )
-        is not None
-    )
-
-
 def symm_ag_dispatch(
     ctx: SymmCommContext,
     hidden_states: torch.Tensor,
@@ -402,11 +368,22 @@ def symm_ag_dispatch(
     *,
     num_experts: int,
     prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
-    scale_alg: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused (optional bf16->MXFP8) + TopK UBMEM P2P AllGather + SIMD Stable Sort + 1-Read-K-Write Gather."""
-    global _LOGGED_AG_DISP_HIT, _LOGGED_AG_DISP_BF16_HIT
+    """Fused MXFP8+TopK UBMEM P2P AllGather + SIMD Stable Sort + 1-Read-K-Write Gather."""
+    global _LOGGED_AG_DISP_HIT
     assert ctx.ag_disp_peer_ptrs is not None
+    if prequantized_mx is not None:
+        x_fp8, x_sf = prequantized_mx
+    else:
+        x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
+            hidden_states,
+            dst_type=torch.float8_e4m3fn,
+            scale_alg=1,
+        )
+    if not x_fp8.is_contiguous():
+        x_fp8 = x_fp8.contiguous()
+    if not x_sf.is_contiguous():
+        x_sf = x_sf.contiguous()
     if not topk_ids.is_contiguous():
         topk_ids = topk_ids.contiguous()
     if not topk_weights.is_contiguous():
@@ -420,54 +397,6 @@ def symm_ag_dispatch(
     expanded_row_idx = torch.empty((n,), dtype=torch.int32, device=device)
     expert_tokens = torch.empty((num_experts,), dtype=torch.int64, device=device)
     topk_weights_bf16 = torch.empty((m_glob, ctx.top_k), dtype=torch.bfloat16, device=device)
-
-    if (
-        prequantized_mx is None
-        and not _DISABLE_SYMM_AG_FUSED_QUANT
-        and hidden_states.dtype == torch.bfloat16
-        and (ctx.hidden % 1024) == 0
-    ):
-        if not hidden_states.is_contiguous():
-            hidden_states = hidden_states.contiguous()
-        _AG_DISP_EXT.symm_ag_dispatch_bf16(
-            hidden_states,
-            topk_ids,
-            topk_weights,
-            sorted_x,
-            dyn_scale,
-            expanded_row_idx,
-            expert_tokens,
-            topk_weights_bf16,
-            ctx.ag_disp_peer_ptrs,
-            ctx.rank_idx,
-            ctx.num_ranks,
-            m_pad,
-            num_experts,
-            ctx.max_m_pad,
-            scale_alg,
-        )
-        if not _LOGGED_AG_DISP_BF16_HIT:
-            _LOGGED_AG_DISP_BF16_HIT = True
-            print(
-                f"[SYMM_AG_DISPATCH_BF16] ENABLED rank={ctx.rank_idx}/{ctx.num_ranks} "
-                f"m_loc={hidden_states.shape[0]} m_pad={m_pad} H={ctx.hidden} K={ctx.top_k} "
-                f"E={num_experts} scale_alg={scale_alg}",
-                flush=True,
-            )
-        return sorted_x, expanded_row_idx, expert_tokens, dyn_scale, topk_weights_bf16
-
-    if prequantized_mx is not None:
-        x_fp8, x_sf = prequantized_mx
-    else:
-        x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
-            hidden_states,
-            dst_type=torch.float8_e4m3fn,
-            scale_alg=scale_alg,
-        )
-    if not x_fp8.is_contiguous():
-        x_fp8 = x_fp8.contiguous()
-    if not x_sf.is_contiguous():
-        x_sf = x_sf.contiguous()
 
     _AG_DISP_EXT.symm_ag_dispatch(
         x_fp8,
