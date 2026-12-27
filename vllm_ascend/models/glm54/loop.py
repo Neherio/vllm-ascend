@@ -13,8 +13,8 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
-from vllm_ascend.models.glm54.attention import LoopAttentionImpl
-from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
+from vllm_ascend.models.glm54.attention import Glm54WindowSFABackend, LoopAttentionImpl
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig, window_cache_spec
 
 
 class DampGate(nn.Module):
@@ -122,13 +122,16 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
         context[prefix] = self
 
     def get_attn_backend(self):
-        return self.impl.source.get_attn_backend()
+        return Glm54WindowSFABackend
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig):
-        return self.impl.source.get_kv_cache_spec(vllm_config)
+        spec = self.impl.source.get_kv_cache_spec(vllm_config)
+        return window_cache_spec(vllm_config, spec)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> Glm54WindowLayerConfig:
-        config = SlidingWindowManager.layer_config(self.get_kv_cache_spec(vllm_config), sliding_window=self.impl.window)
+        source = self.impl.source.get_kv_cache_spec(vllm_config)
+        spec = Glm54WindowLayerConfig.layout_spec(vllm_config, source)
+        config = SlidingWindowManager.layer_config(spec, sliding_window=self.impl.window)
         return Glm54WindowLayerConfig(
             spec=config.spec,
             manager_config=config.manager_config,
