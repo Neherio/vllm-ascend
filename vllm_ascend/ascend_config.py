@@ -1046,18 +1046,6 @@ class AscendConfig:
         self.ascend_log_path = self.ascend_log_path or _DEFAULT_ASCEND_LOG_PATH
         return self
 
-    def _validate_dsv41_mqsmla_tp(self, vllm_config: VllmConfig) -> None:
-        # Lazy import: mqsmla_fast_path imports hardware_profile/utils outside config bootstrap.
-        from vllm_ascend.models.deepseek_v41.mqsmla_fast_path import (
-            ensure_dsv41_mqsmla_tp_config,
-        )
-
-        if ensure_dsv41_mqsmla_tp_config(vllm_config):
-            logger.info_once(
-                "DeepSeek-V4.1 A5 mqsmla attention TP=%d path enabled.",
-                vllm_config.parallel_config.tensor_parallel_size,
-            )
-
     def _disable_dsv41_tp_engram_overlap(self, vllm_config: VllmConfig) -> None:
         parallel_config = getattr(vllm_config, "parallel_config", None)
         additional_config = getattr(vllm_config, "additional_config", None) or {}
@@ -1154,7 +1142,6 @@ class AscendConfig:
             )
         self._derive_eplb_config(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
-        self._validate_dsv41_mqsmla_tp(vc)
         self._disable_dsv41_tp_engram_overlap(vc)
 
         # enable_shared_expert_dp = val and ep and tp>1

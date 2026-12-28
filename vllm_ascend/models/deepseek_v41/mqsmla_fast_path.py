@@ -124,7 +124,7 @@ def dsv41_mqsmla_tp_unsupported(vllm_config: Any) -> list[str]:
 
 
 def ensure_dsv41_mqsmla_tp_config(vllm_config: Any) -> bool:
-    """Validate DeepSeek-V4.1 A5 packed-cache mqsmla attention TP during AscendConfig init.
+    """Validate DeepSeek-V4.1 A5 packed-cache mqsmla attention TP during platform model validation.
 
     Returns True when the A5 packed-cache mqsmla attention TP (> 1) path is
     active and supported, False for TP=1 deployments, non-A5 hardware,

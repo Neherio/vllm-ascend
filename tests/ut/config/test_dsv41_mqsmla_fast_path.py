@@ -22,6 +22,7 @@ from vllm_ascend.ascend_config import (
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+from vllm_ascend.models.config import validate_model_constraints
 from vllm_ascend.models.deepseek_v41 import mqsmla_fast_path as gate
 
 
@@ -132,7 +133,7 @@ class TestDSV41MqsmlaFastPath(unittest.TestCase):
             ):
                 self.assertIn(fragment, joined)
 
-    def test_derive_and_validate_auto_admits_supported_tp(self):
+    def test_validate_model_constraints_auto_admits_supported_tp(self):
         mooncake_decode_bench = KVTransferConfig(
             kv_connector="MooncakeConnectorV2",
             kv_role="kv_consumer",
@@ -142,16 +143,18 @@ class TestDSV41MqsmlaFastPath(unittest.TestCase):
             for tp_size, kv_transfer in [(4, None), (8, None), (8, mooncake_decode_bench)]:
                 with self.subTest(tp_size=tp_size, has_kv_transfer=kv_transfer is not None):
                     config = _make_vllm_config(tp=tp_size, dp=1, kv_transfer=kv_transfer)
-                    derived = _ascend_config().derive_and_validate(config)
-                    self.assertIsInstance(derived, AscendConfig)
+                    ascend_cfg = _ascend_config().derive_and_validate(config)
+                    self.assertIsInstance(ascend_cfg, AscendConfig)
+                    validate_model_constraints(config, ascend_cfg)
 
                     try:
                         derived_init = init_ascend_config(config)
                         self.assertIsInstance(derived_init, AscendConfig)
+                        validate_model_constraints(config, derived_init)
                     finally:
                         clear_ascend_config()
 
-    def test_derive_and_validate_rejects_unvalidated_a5_mqsmla_tp_combinations(self):
+    def test_validate_model_constraints_rejects_unvalidated_a5_mqsmla_tp_combinations(self):
         cases: list[tuple[str, dict[str, Any], str]] = [
             ("non_divisor_tp", {"tp": 3, "dp": 1}, "local attention Q heads must be in 1..64"),
             ("dp_gt_1", {"tp": 4, "dp": 2}, "data_parallel_size must be 1"),
@@ -167,9 +170,9 @@ class TestDSV41MqsmlaFastPath(unittest.TestCase):
             ):
                 config = _make_vllm_config(**cfg_kwargs)
                 with self.assertRaisesRegex(ValueError, expected_msg):
-                    _ascend_config().derive_and_validate(config)
+                    validate_model_constraints(config, _ascend_config())
 
-    def test_derive_and_validate_allows_non_a5_tp_and_alternative_backends(self):
+    def test_validate_model_constraints_allows_non_a5_tp_and_alternative_backends(self):
         non_a5_cases: list[tuple[str, dict[str, Any]]] = [
             ("dsv41_tp1", {"model_type": "deepseek_v41_text", "tp": 1, "dp": 8}),
             ("other_model_tp8", {"model_type": "qwen3_moe", "tp": 8, "dp": 1}),
@@ -193,7 +196,7 @@ class TestDSV41MqsmlaFastPath(unittest.TestCase):
             ):
                 config = _make_vllm_config(**cfg_kwargs)
                 self.assertFalse(gate.ensure_dsv41_mqsmla_tp_config(config))
-                _ascend_config().derive_and_validate(config)
+                validate_model_constraints(config, _ascend_config())
 
         # Even on A5, selecting another attention backend bypasses the mqsmla gate.
         with patch.object(gate, "hardware_supports_dsv41_packed_cache", return_value=True):
@@ -203,7 +206,7 @@ class TestDSV41MqsmlaFastPath(unittest.TestCase):
                 attention_backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41,
             )
             self.assertFalse(gate.ensure_dsv41_mqsmla_tp_config(config))
-            _ascend_config().derive_and_validate(config)
+            validate_model_constraints(config, _ascend_config())
 
     def test_hardware_support_reads_hardware_profile_capability(self):
         class FakeProfile:
