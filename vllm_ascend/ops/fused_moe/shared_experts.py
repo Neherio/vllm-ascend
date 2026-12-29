@@ -199,7 +199,12 @@ class AscendSharedExperts:
         self.quant_type = quant_type
         self.lora_context = None
         ascend_config = get_ascend_config()
-        self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
+        # Fused MegaMoe / TP-MegaMoE paths consume checkpoint shared weights in-place
+        # without standalone split-stream conversion or validate_consistency().
+        megamoe_fused_shared = bool(
+            getattr(moe_config, "tp_megamoe", False) or getattr(moe_config, "deepgemm_mega_moe", False)
+        )
+        self.multistream_overlap = ascend_config.multistream_overlap_shared_expert and not megamoe_fused_shared
         self.enable_block_fp8_swiglu_mx = False
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
@@ -796,6 +801,8 @@ class AscendSharedExperts:
 
     def validate_consistency(self):
         """Validate that split shared expert computation matches integrated computation."""
+        if getattr(self, "megamoe_shared_weights_ready", False):
+            return
         test_input = (
             torch.rand(
                 10,

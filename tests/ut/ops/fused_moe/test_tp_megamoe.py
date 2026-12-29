@@ -388,5 +388,55 @@ class TestTpMegaMoE(unittest.TestCase):
                 expected = torch.tensor([[3, 7, -1, 12, 0, 5]], dtype=torch.int32)[:, :topk].expand(4, topk)
                 self.assertTrue(torch.equal(seen_kernel_ids[0][1], expected))
 
+    def test_shared_experts_skips_multistream_validation_when_tp_megamoe(self):
+        from vllm_ascend.ops.fused_moe import shared_experts as se
+
+        shared_layer = SimpleNamespace(
+            gate_up_proj=SimpleNamespace(input_size=5120, bias=None, quant_method=None),
+            down_proj=SimpleNamespace(bias=None, quant_method=None),
+            act_fn=se.SiluAndMul.__new__(se.SiluAndMul),
+            expert_gate=None,
+        )
+        moe_cfg = _make_moe_config(
+            in_dtype=torch.bfloat16,
+            swiglu_limit=0.0,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            is_sequence_parallel=False,
+            tp_megamoe=True,
+        )
+        moe_cfg.is_sequence_parallel = False
+        calls = []
+
+        class _FakeRoutedQuantMethod:
+            def process_weights_after_loading(self, layer):
+                calls.append("routed_processed")
+
+        routed_qm = _FakeRoutedQuantMethod()
+        ascend_cfg = SimpleNamespace(
+            multistream_overlap_shared_expert=True,
+            enable_shared_expert_dp=False,
+            megamoe_shared_expert_fusion=False,
+        )
+        with (
+            patch.object(se, "get_ascend_config", return_value=ascend_cfg),
+            patch.object(se, "shared_expert_tp_enable", return_value=False),
+        ):
+            shared = se.AscendSharedExperts(
+                layer=shared_layer,
+                moe_config=moe_cfg,
+                quant_type=QuantType.W4A8MXFP,
+                quant_method=routed_qm,
+            )
+
+        self.assertFalse(shared.multistream_overlap)
+        with patch.object(shared, "validate_consistency", side_effect=AssertionError("should not validate")):
+            routed_qm.process_weights_after_loading(SimpleNamespace())
+        self.assertEqual(calls, ["routed_processed"])
+
+        shared.megamoe_shared_weights_ready = True
+        shared.validate_consistency()
+
+
 if __name__ == "__main__":
     unittest.main()
