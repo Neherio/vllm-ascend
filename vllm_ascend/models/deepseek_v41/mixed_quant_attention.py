@@ -299,6 +299,7 @@ def qsmla(
         # Packed mixed FP8/FP4 cache (544/320 bytes/token) uses quant_mode=4.
         quant_mode=4,
         softmax_scale=softmax_scale,
+        cmp_ratio=ratio if ratio else 1,
         layout_q="TND",
         layout_kv="PA_BBND",
         return_softmax_lse=False,

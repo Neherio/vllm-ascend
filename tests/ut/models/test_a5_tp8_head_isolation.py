@@ -40,6 +40,7 @@ def _patch_smla(captured: dict[str, Any]):
     def fake_mla(query, **kwargs):
         captured["q_heads"] = query.shape[1]
         captured["metadata"] = kwargs["metadata"]
+        captured["cmp_ratio"] = kwargs.get("cmp_ratio")
         return query, None
 
     with (
@@ -102,3 +103,27 @@ class TestA5Tp8HeadIsolation(unittest.TestCase):
         self.assertIs(out, q)
         self.assertEqual(captured["q_heads"], 8)
         self.assertIs(captured["metadata"], metadata.swa.a5_smla_plans[0])
+        self.assertEqual(captured["cmp_ratio"], 1)
+
+    def test_qsmla_forwards_compressed_plan_ratio(self):
+        captured: dict[str, Any] = {}
+        metadata = _metadata(num_heads=8, ratio=2, tokens=3)
+        q = torch.zeros((3, 8, 512))
+        cmp_kv = torch.empty((2, 128, 1, 320), dtype=torch.uint8)
+        cmp_indices = torch.zeros((3, 512), dtype=torch.int32)
+        cmp_lengths = torch.full((3, 1), 16, dtype=torch.int32)
+        with _patch_smla(captured):
+            out = mqa.qsmla(
+                q,
+                torch.empty(1),
+                cmp_kv,
+                metadata,
+                cmp_indices,
+                compressed_lengths=cmp_lengths,
+                window_size=128,
+                sinks=torch.zeros(8),
+                softmax_scale=1,
+            )
+        self.assertIs(out, q)
+        self.assertIs(captured["metadata"], metadata.swa.a5_smla_plans[2])
+        self.assertEqual(captured["cmp_ratio"], 2)

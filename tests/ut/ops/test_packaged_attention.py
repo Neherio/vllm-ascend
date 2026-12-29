@@ -241,7 +241,37 @@ def test_repo_mqsmla_compute_adapter_routes_mode4(monkeypatch):
     kw = captured["kwargs"]
     assert kw["ori_kv"] is kv and kw["metadata"] is metadata
     assert kw["rope_head_dim"] == 64 and kw["softmax_scale"] == 0.5
+    assert kw["cmp_ratio"] == 1
     assert kw["topk_value_mode"] == 1
+
+    # Explicit cmp_ratio (e.g. compressed C2 plan) must reach the repo compute op
+    # and match the torch.library custom op schema/fake registration.
+    ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        ori_kv=kv,
+        metadata=metadata,
+        quant_mode=4,
+        softmax_scale=0.5,
+        cmp_ratio=2,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        return_softmax_lse=False,
+    )
+    assert captured["kwargs"]["cmp_ratio"] == 2
+
+    q_meta = torch.empty((3, 8, 512), dtype=torch.bfloat16, device="meta")
+    kv_meta = torch.empty((2, 128, 1, 544), dtype=torch.uint8, device="meta")
+    meta_out, meta_lse = torch.ops.vllm_ascend.mixed_quant_sparse_flash_mla(
+        q_meta,
+        ori_kv=kv_meta,
+        quant_mode=4,
+        softmax_scale=0.5,
+        cmp_ratio=2,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        return_softmax_lse=False,
+    )
+    assert meta_out.shape == q_meta.shape and meta_lse.shape == (0,)
 
 
 def test_mode4_tp1_falls_back_to_dsl_mode1_when_repo_ops_missing(monkeypatch):

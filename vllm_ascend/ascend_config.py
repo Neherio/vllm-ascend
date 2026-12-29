@@ -1059,7 +1059,8 @@ class AscendConfig:
         ):
             logger.warning(
                 "Disabling multistream_engram_overlap for DeepSeek-V4.1 with TP=%d to avoid "
-                "cross-stream HCCL AllGather/AllReduce deadlock on the TP group under ACLGraph. "
+                "cross-stream HCCL AllGather/AllReduce deadlock on the TP group "
+                "(affects both eager and ACLGraph execution). "
                 "Set additional_config.multistream_engram_overlap explicitly to override.",
                 parallel_config.tensor_parallel_size,
             )

@@ -497,7 +497,7 @@ torch.library.define(
     "cmp_sparse_indices=None, Tensor? ori_block_table=None, Tensor? cmp_block_table=None, Tensor? "
     "cu_seqlens_q=None, Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
     "Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, Tensor? sinks=None, Tensor? metadata=None, "
-    'int quant_mode, float? softmax_scale=None, str layout_q="TND", str layout_kv="PA_BBND", bool '
+    'int quant_mode, float? softmax_scale=None, int cmp_ratio=1, str layout_q="TND", str layout_kv="PA_BBND", bool '
     "return_softmax_lse=False) -> (Tensor, Tensor)",
 )
 
@@ -555,6 +555,7 @@ def _mixed_quant_sparse_flash_mla_fake(
     metadata=None,
     quant_mode,
     softmax_scale=None,
+    cmp_ratio=1,
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
@@ -683,6 +684,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     metadata=None,
     quant_mode,
     softmax_scale=None,
+    cmp_ratio=1,
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
@@ -710,7 +712,7 @@ def _mixed_quant_sparse_flash_mla_impl(
             metadata=metadata,
             rope_head_dim=64,
             softmax_scale=softmax_scale,
-            cmp_ratio=1,
+            cmp_ratio=cmp_ratio,
             ori_mask_mode=0,
             cmp_mask_mode=0,
             ori_win_left=-1,

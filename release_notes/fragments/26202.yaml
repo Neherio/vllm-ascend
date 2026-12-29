@@ -14,7 +14,8 @@ entries:
     text: >-
       For DeepSeek-V4.1 models with Engram running with `TP > 1`,
       `multistream_engram_overlap` now defaults to `false` (previously `true`
-      on A5) to prevent cross-stream HCCL deadlocks under ACLGraph. Set
+      on A5) to prevent cross-stream HCCL deadlocks across both eager and
+      ACLGraph execution. Set
       `multistream_engram_overlap` explicitly in `--additional-config` to
       override.
     model: DeepSeek-V4.1-Flash
