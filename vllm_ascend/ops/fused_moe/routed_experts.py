@@ -629,11 +629,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         )
 
     def can_use_mega_gate(self, backend, gate, hidden_states, image_token_mask=None):
+        has_tp_megamoe = getattr(self, "_tp_megamoe", None) is not None and backend is getattr(self, "_tp_megamoe", None)
         return (
             not _EXTRA_CTX.in_profile_run
             and not self.mix_placement
             and isinstance(self.router, AscendFusedTopKRouter)
-            and get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2
+            and (has_tp_megamoe or get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2)
             and backend.supports_mega_gate(self, gate, hidden_states, image_token_mask)
         )
 
@@ -785,16 +786,28 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     shared_experts_input=None,
                 )
             else:
-                assert self.moe_config.deepgemm_mega_moe and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
-                fused_experts_results = self._deepgemm_mega_moe.apply(
-                    self,
-                    hidden_states,
-                    None,
-                    None,
-                    gate=mega_gate,
-                    prequantized_mx=prequantized_mx,
-                    image_token_mask=image_token_mask,
-                )
+                tp_megamoe = getattr(self, "_tp_megamoe", None)
+                if tp_megamoe is not None:
+                    fused_experts_results = tp_megamoe.apply(
+                        self,
+                        hidden_states,
+                        None,
+                        None,
+                        gate=mega_gate,
+                        prequantized_mx=prequantized_mx,
+                        image_token_mask=image_token_mask,
+                    )
+                else:
+                    assert self.moe_config.deepgemm_mega_moe and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+                    fused_experts_results = self._deepgemm_mega_moe.apply(
+                        self,
+                        hidden_states,
+                        None,
+                        None,
+                        gate=mega_gate,
+                        prequantized_mx=prequantized_mx,
+                        image_token_mask=image_token_mask,
+                    )
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
@@ -811,7 +824,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
                 all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
             if mega_gate is not None:
-                topk_ids = self._deepgemm_mega_moe.topk_ids[: hidden_states.shape[0]]
+                mega_backend = getattr(self, "_tp_megamoe", None) or self._deepgemm_mega_moe
+                topk_ids = mega_backend.topk_ids[: hidden_states.shape[0]]
             assert topk_ids is not None
             eplb_state.record_load(
                 fused_experts_results.expert_tokens,

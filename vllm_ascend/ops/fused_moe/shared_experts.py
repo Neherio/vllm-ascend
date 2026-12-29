@@ -272,6 +272,12 @@ class AscendSharedExperts:
             self._wrap_linear_for_megamoe_fusion(self.layer.gate_up_proj, "w1", preserve_checkpoint=True)
             self._wrap_linear_for_megamoe_fusion(self.layer.down_proj, "w2", preserve_checkpoint=True)
             return
+        if getattr(self.moe_config, "tp_megamoe", False) is True:
+            if reason := self._megamoe_shared_incompatibility():
+                raise ValueError(f"TP-MegaMoE cannot fuse this shared expert: {reason}")
+            self._wrap_linear_for_megamoe_fusion(self.layer.gate_up_proj, "w1", preserve_checkpoint=True)
+            self._wrap_linear_for_megamoe_fusion(self.layer.down_proj, "w2", preserve_checkpoint=True)
+            return
         if not use_cann_megamoe(get_current_vllm_config()):
             return
         # Only enable_fused_mc2=3 opts into fusing the shared expert into the

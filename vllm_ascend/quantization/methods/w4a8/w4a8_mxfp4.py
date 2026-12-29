@@ -34,6 +34,10 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
     EplbExpertTensorList,
 )
+from vllm_ascend.ops.fused_moe.tp_megamoe import (
+    can_allow_unpadded_tp_megamoe_for_layer,
+    can_use_tp_megamoe_for_layer,
+)
 from vllm_ascend.ops.fused_moe.tp_moe_fused_mlp import (
     can_allow_unpadded_tp_fused_mlp_for_layer,
     can_use_tp_fused_mlp_for_layer,
@@ -199,7 +203,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # tp_moe_fused_mlp kernel without 64-alignment padding.
         if self.group_size == 32 and intermediate_size_per_partition % 64:
             if not self.use_expert_weight_list:
-                if can_allow_unpadded_tp_fused_mlp_for_layer(layer, self.quant_type, intermediate_size_per_partition):
+                if can_allow_unpadded_tp_megamoe_for_layer(layer, self.quant_type, intermediate_size_per_partition) or can_allow_unpadded_tp_fused_mlp_for_layer(layer, self.quant_type, intermediate_size_per_partition):
                     return
             raise ValueError(
                 "W4A8-MXFP4 routed expert kernels require the per-rank intermediate size "
@@ -333,7 +337,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
-        if getattr(layer, "_deepgemm_mega_moe", None) is not None:
+        if getattr(layer, "_deepgemm_mega_moe", None) is not None or getattr(layer, "_tp_megamoe", None) is not None:
             return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "w13_weight_list"):
             # The expert weights are cast with parameters, so EPLB cannot
@@ -366,6 +370,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
             # The native packer consumes the original checkpoint weights and scales.
             layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            layer._mxfp4_transformed = True
+            return
+        if getattr(moe_config, "tp_megamoe", False) is True and can_use_tp_megamoe_for_layer(layer, self.quant_type):
+            from vllm_ascend.ops.fused_moe.tp_megamoe import TpMegaMoEExperts
+
+            layer._tp_megamoe = TpMegaMoEExperts(layer)
             layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
@@ -449,8 +459,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         """
         if not getattr(layer, "_mxfp4_transformed", False):
             return
-        if hasattr(layer, "_deepgemm_mega_moe"):
-            raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP4 weights.")
+        if hasattr(layer, "_deepgemm_mega_moe") or hasattr(layer, "_tp_megamoe"):
+            raise RuntimeError("RL weight reload cannot restore packed MegaMoE MXFP4 weights.")
         if hasattr(layer, "_tp_fused_mlp_cfg"):
             raise RuntimeError("RL weight reload cannot restore packed TP-MoE fused MLP MXFP4 weights.")
         if self.use_expert_weight_list:

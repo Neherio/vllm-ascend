@@ -387,19 +387,26 @@ class DeepseekV41MoE(nn.Module):
         image_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Use the model's mHC producer and consume its MXFP8 in one graph op."""
-        if self.tp_size != 1 or self.is_sequence_parallel:
+        if self.is_sequence_parallel:
             return None
         config = get_ascend_config()
-        if not is_deepgemm_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
+        if config.ascend_compilation_config.enable_super_kernel:
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)
         if (
             routed is None
-            or getattr(routed, "_deepgemm_mega_moe", None) is None
             or not runner.is_internal_router
             or routed.enable_npugraph_ex_static_kernel
         ):
+            return None
+        has_deepgemm = (
+            self.tp_size == 1
+            and is_deepgemm_mega_moe_requested()
+            and getattr(routed, "_deepgemm_mega_moe", None) is not None
+        )
+        has_tp_megamoe = self.tp_size > 1 and getattr(routed, "_tp_megamoe", None) is not None
+        if not (has_deepgemm or has_tp_megamoe):
             return None
         return mega_mhc_moe(
             x,
@@ -1141,7 +1148,11 @@ class DecoderMHCState:
 
 
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
-    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
+    from vllm_ascend.ops.fused_moe.tp_megamoe import is_tp_megamoe_enabled
+
+    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not (
+        is_deepgemm_mega_moe_requested() or is_tp_megamoe_enabled()
+    ):
         return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
@@ -1332,7 +1343,15 @@ class DeepseekV41DecoderLayer(nn.Module):
                 fused_ffn is not None
                 and not self.use_sequence_parallel
                 and not self.use_pcp
-                and self.mlp.tp_size == 1
+                and (
+                    self.mlp.tp_size == 1
+                    or getattr(
+                        getattr(getattr(self.mlp, "experts", None), "routed_experts", None),
+                        "_tp_megamoe",
+                        None,
+                    )
+                    is not None
+                )
                 and x.shape[0] > 0
             ):
                 outputs = fused_ffn(*args, input_ids=input_ids, image_token_mask=image_token_mask)

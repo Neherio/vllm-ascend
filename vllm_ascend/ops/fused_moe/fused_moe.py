@@ -221,7 +221,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self.quant_type,
                 self._quant_method,
             )
-            if self.moe_config.deepgemm_mega_moe:
+            if self.moe_config.deepgemm_mega_moe or getattr(self.moe_config, "tp_megamoe", False):
                 routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
             # Weight loading runs after construction, so the shared expert
             # hands out a live payload that it fills in once both shared
@@ -260,12 +260,17 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
     def mega_mhc_mx_output(self, x: torch.Tensor, image_token_mask: torch.Tensor | None = None):
         """Resolve the routed scratch only when MoE will consume the same rows."""
-        backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
+        tp_backend = getattr(self.routed_experts, "_tp_megamoe", None)
+        backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None) or tp_backend
         if (
             backend is None
             # DeepGEMM's all-to-all prepare preserves nonempty local rows at TP1,
-            # even when the shared DP context advertises a larger padded count.
-            or (self.moe_config.tp_group.world_size > 1 and (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0])
+            # while non-SP TP-MegaMoE consumes exact unpadded local rows directly.
+            or (
+                tp_backend is None
+                and self.moe_config.tp_group.world_size > 1
+                and (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0]
+            )
             or not self._megamoe_shared_expert_fused
             or not self.is_internal_router
             or not self.routed_experts.can_use_mega_gate(backend, self.gate, x, image_token_mask)
@@ -576,6 +581,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
     @property
     def _fused_output_is_reduced(self) -> bool:
+        routed = getattr(self, "routed_experts", None)
+        if routed is not None and getattr(routed, "_tp_megamoe", None) is not None:
+            return True
         # For MC2/ALLTOALL/FUSED_MC2 comm types, finalize() already includes
         # TP all-reduce for the routed output, and AscendSharedExperts.forward
         # handles it for the shared output. Signal this to the upstream
@@ -602,11 +610,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # CPython and falls back to nn.Module.__getattr__, which reports a
         # misleading "no attribute '_megamoe_shared_expert_fused'" error.
         shared_experts = getattr(self, "ascend_shared_experts", None)
+        routed = getattr(self, "routed_experts", None)
+        has_tp_megamoe = routed is not None and getattr(routed, "_tp_megamoe", None) is not None
         return (
             shared_experts is not None
             and getattr(shared_experts, "megamoe_shared_weights_ready", False)
             and not getattr(shared_experts, "_megamoe_shared_fusion_disabled", False)
-            and get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2
+            and (has_tp_megamoe or get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2)
         )
 
     @property
@@ -856,7 +866,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
                 hidden_states, _, _ = self._maybe_pad_hidden_states(shared_experts_input, hidden_states)
 
-            backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
+            backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None) or getattr(
+                self.routed_experts, "_tp_megamoe", None
+            )
             if (
                 backend is not None
                 and self._megamoe_shared_expert_fused

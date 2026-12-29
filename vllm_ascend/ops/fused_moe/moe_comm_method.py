@@ -82,6 +82,9 @@ def setup_moe_comm_method(
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )
+    from vllm_ascend.ops.fused_moe.tp_megamoe import can_use_tp_megamoe_for_config
+
+    moe_config.tp_megamoe = can_use_tp_megamoe_for_config(moe_config, quant_type)
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
@@ -253,6 +256,18 @@ class AllGatherCommImpl(MoECommMethod):
 
     def _get_prepare_finalize(self):
         return PrepareAndFinalizeWithAllGather(self.moe_config)
+
+    def fused_experts(self, fused_experts_input: MoEFusedExpertsInput, quant_method=None):
+        layer = cast(torch.nn.Module, fused_experts_input.layer)
+        tp_megamoe = getattr(layer, "_tp_megamoe", None)
+        if tp_megamoe is not None:
+            return tp_megamoe.apply(
+                layer,
+                fused_experts_input.hidden_states,
+                fused_experts_input.topk_weights,
+                fused_experts_input.topk_ids,
+            )
+        return super().fused_experts(fused_experts_input, quant_method=quant_method)
 
 
 class MC2CommImpl(MoECommMethod):
