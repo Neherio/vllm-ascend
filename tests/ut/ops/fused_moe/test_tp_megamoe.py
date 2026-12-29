@@ -118,6 +118,7 @@ class TestTpMegaMoE(unittest.TestCase):
         def fake_mega_gate(x, w, topk, *args, out=None, **kwargs):
             calls["mega_gate"] += 1
             ids_out, wts_out = out
+            self.assertEqual(ids_out.dtype, torch.int64)
             ids_out.fill_(2)
             wts_out.fill_(0.25)
 
@@ -146,6 +147,7 @@ class TestTpMegaMoE(unittest.TestCase):
             out,
         ):
             calls["kernel"] += 1
+            self.assertEqual(routed_ids.dtype, torch.int32)
             self.assertEqual(peer_ptrs, (101, 102, 103, 104, 105, 106, 107, 108))
             self.assertEqual(rank_idx, 3)
             self.assertEqual(num_ranks, 8)
@@ -171,6 +173,7 @@ class TestTpMegaMoE(unittest.TestCase):
             input_fp8=torch.zeros((64, 5120), dtype=torch.uint8).view(torch.float8_e4m3fn),
             input_scale=torch.zeros((64, 80), dtype=torch.int16),
             topk_ids=torch.zeros((64, 6), dtype=torch.int32),
+            topk_ids_i64=torch.zeros((64, 6), dtype=torch.int64),
             topk_weights=torch.zeros((64, 6), dtype=torch.float32),
             work_buf=torch.zeros((tm._required_work_buf_bytes(64, 6),), dtype=torch.uint8),
             meta_buf=torch.zeros((tm._META_BUF_U64,), dtype=torch.int64),
@@ -256,6 +259,134 @@ class TestTpMegaMoE(unittest.TestCase):
             self.assertEqual(tuple(res2.routed_out.shape), (100, 5120))
             self.assertTrue(torch.all(res2.routed_out == 7.5))
 
+
+    def test_mega_gate_int64_to_int32_static_bridge(self):
+        import weakref
+
+        class _WeakBox(SimpleNamespace):
+            pass
+
+        seen_gate_ids = []
+        seen_kernel_ids = []
+
+        def fake_mega_gate(x, w, topk, *args, out=None, **kwargs):
+            ids_out, wts_out = out
+            self.assertEqual(ids_out.dtype, torch.int64)
+            seen_gate_ids.append((ids_out.data_ptr(), ids_out.shape, ids_out.dtype))
+            sample = torch.tensor([[3, 7, -1, 12, 0, 5]], dtype=torch.int64)[:, :topk]
+            ids_out.copy_(sample.expand_as(ids_out))
+            wts_out.fill_(0.5)
+
+        def fake_kernel(
+            x_fp8,
+            x_sf,
+            routed_ids,
+            routed_wts,
+            *args,
+            out,
+            **kwargs,
+        ):
+            self.assertEqual(routed_ids.dtype, torch.int32)
+            seen_kernel_ids.append((routed_ids.data_ptr(), routed_ids.clone()))
+            out.fill_(1.0)
+            return out
+
+        fake_dg = SimpleNamespace(bf16_mega_gate=fake_mega_gate, _C=SimpleNamespace(SymmBuffer=object))
+        fake_scratch = tm._TpMegaMoESharedScratch(
+            symm_handle=object(),
+            peer_ptrs=(101, 102, 103, 104, 105, 106, 107, 108),
+            rank_idx=0,
+            num_ranks=8,
+            kernel_max_tokens=64,
+            max_topk=6,
+            input_fp8=torch.zeros((64, 5120), dtype=torch.uint8).view(torch.float8_e4m3fn),
+            input_scale=torch.zeros((64, 80), dtype=torch.int16),
+            topk_ids=torch.zeros((64, 6), dtype=torch.int32),
+            topk_ids_i64=torch.zeros((64, 6), dtype=torch.int64),
+            topk_weights=torch.zeros((64, 6), dtype=torch.float32),
+            work_buf=torch.zeros((tm._required_work_buf_bytes(64, 6),), dtype=torch.uint8),
+            meta_buf=torch.zeros((tm._META_BUF_U64,), dtype=torch.int64),
+        )
+        def _make_shared_obj():
+            return _WeakBox(
+                finegrained_tp_group=None,
+                megamoe_shared_weights_ready=False,
+                layer=SimpleNamespace(
+                    gate_up_proj=SimpleNamespace(
+                        weight=SimpleNamespace(
+                            data=torch.zeros((576, 5120), dtype=torch.uint8).view(torch.float8_e4m3fn)
+                        ),
+                        weight_scale=SimpleNamespace(data=torch.full((576, 160), 127, dtype=torch.uint8)),
+                    ),
+                    down_proj=SimpleNamespace(
+                        weight=SimpleNamespace(
+                            data=torch.zeros((5120, 288), dtype=torch.uint8).view(torch.float8_e4m3fn)
+                        ),
+                        weight_scale=SimpleNamespace(data=torch.full((5120, 9), 127, dtype=torch.uint8)),
+                    ),
+                ),
+            )
+
+        router = SimpleNamespace(
+            eplb_state=None,
+            bias_vl=None,
+            scoring_func="sqrtsoftplus",
+            renormalize=True,
+            use_grouped_topk=False,
+            custom_routing_function=None,
+            tid2eid=None,
+            capture_fn=None,
+            routed_scaling_factor=1.5,
+        )
+        fake_vllm_cfg = SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+            lora_config=None,
+            parallel_config=SimpleNamespace(use_ubatching=False),
+        )
+
+        for topk in (6, 3):
+            seen_gate_ids.clear()
+            seen_kernel_ids.clear()
+            shared_obj = _make_shared_obj()
+            num_experts = 384 if topk == 6 else 128
+            layer = SimpleNamespace(
+                moe_config=_make_moe_config(
+                    num_experts=num_experts, num_logical_experts=num_experts, experts_per_token=topk
+                ),
+                apply_router_weight_on_input=False,
+                router=router,
+                w13_weight=SimpleNamespace(data=torch.zeros((num_experts, 576, 2560), dtype=torch.uint8)),
+                w13_weight_scale=SimpleNamespace(data=torch.full((num_experts, 576, 160), 125, dtype=torch.uint8)),
+                w2_weight=SimpleNamespace(data=torch.zeros((num_experts, 5120, 144), dtype=torch.uint8)),
+                w2_weight_scale=SimpleNamespace(data=torch.full((num_experts, 5120, 9), 125, dtype=torch.uint8)),
+                _deepgemm_mega_moe_shared_experts=weakref.ref(shared_obj),
+            )
+            with (
+                patch.object(tm, "is_deepseek_v41_vllm_config", return_value=True),
+                patch.object(tm, "_get_flashinfer_tp_megamoe_op", return_value=fake_kernel),
+                patch.object(tm, "_load_deepgemm_tp_runtime", return_value=fake_dg),
+                patch.object(tm, "get_current_vllm_config", return_value=fake_vllm_cfg),
+                patch.object(tm, "_ensure_tp_megamoe_scratch", return_value=fake_scratch),
+            ):
+                experts = tm.TpMegaMoEExperts(layer)
+                self.assertEqual(experts.topk_ids.dtype, torch.int32)
+                self.assertEqual(experts.topk_ids_i64.dtype, torch.int64)
+                self.assertEqual(tuple(experts.topk_ids_i64.shape), (64, topk))
+                gate = SimpleNamespace(
+                    weight=torch.zeros((num_experts, 5120), dtype=torch.bfloat16),
+                    e_score_correction_bias=torch.zeros((num_experts,), dtype=torch.float32),
+                )
+                x4 = torch.zeros((4, 5120), dtype=torch.bfloat16)
+                mx = experts.mx_activation_output(x4)
+                experts.apply(layer, x4, None, None, gate=gate, prequantized_mx=mx)
+                experts.apply(layer, x4, None, None, gate=gate, prequantized_mx=mx)
+
+                self.assertEqual(seen_gate_ids[0][0], experts.topk_ids_i64.data_ptr())
+                self.assertEqual(seen_gate_ids[1][0], experts.topk_ids_i64.data_ptr())
+                self.assertEqual(seen_kernel_ids[0][0], experts.topk_ids.data_ptr())
+                self.assertEqual(seen_kernel_ids[1][0], experts.topk_ids.data_ptr())
+                expected = torch.tensor([[3, 7, -1, 12, 0, 5]], dtype=torch.int32)[:, :topk].expand(4, topk)
+                self.assertTrue(torch.equal(seen_kernel_ids[0][1], expected))
 
 if __name__ == "__main__":
     unittest.main()

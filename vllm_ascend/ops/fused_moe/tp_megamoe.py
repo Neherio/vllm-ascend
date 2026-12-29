@@ -352,6 +352,7 @@ class _TpMegaMoESharedScratch:
     input_fp8: torch.Tensor
     input_scale: torch.Tensor
     topk_ids: torch.Tensor
+    topk_ids_i64: torch.Tensor
     topk_weights: torch.Tensor
     work_buf: torch.Tensor
     meta_buf: torch.Tensor
@@ -393,6 +394,7 @@ def _ensure_tp_megamoe_scratch(
     input_fp8 = torch.empty((kernel_max_tokens, _SUPPORTED_HIDDEN), dtype=torch.float8_e4m3fn, device=device)
     input_scale = torch.empty((kernel_max_tokens, _SUPPORTED_HIDDEN // 64), dtype=torch.int16, device=device)
     topk_ids = torch.empty((kernel_max_tokens, max_topk), dtype=torch.int32, device=device)
+    topk_ids_i64 = torch.empty((kernel_max_tokens, max_topk), dtype=torch.int64, device=device)
     topk_weights = torch.empty((kernel_max_tokens, max_topk), dtype=torch.float32, device=device)
     work_buf = torch.empty((_required_work_buf_bytes(kernel_max_tokens, max_topk),), dtype=torch.uint8, device=device)
     meta_buf = torch.zeros((_META_BUF_U64,), dtype=torch.int64, device=device)
@@ -409,6 +411,7 @@ def _ensure_tp_megamoe_scratch(
         input_fp8=input_fp8,
         input_scale=input_scale,
         topk_ids=topk_ids,
+        topk_ids_i64=topk_ids_i64,
         topk_weights=topk_weights,
         work_buf=work_buf,
         meta_buf=meta_buf,
@@ -484,11 +487,15 @@ class TpMegaMoEExperts:
             self.topk_ids = self.scratch.topk_ids.view(-1)[: self.kernel_max_tokens * self.topk].view(
                 self.kernel_max_tokens, self.topk
             )
+            self.topk_ids_i64 = self.scratch.topk_ids_i64.view(-1)[: self.kernel_max_tokens * self.topk].view(
+                self.kernel_max_tokens, self.topk
+            )
             self.topk_weights = self.scratch.topk_weights.view(-1)[: self.kernel_max_tokens * self.topk].view(
                 self.kernel_max_tokens, self.topk
             )
         else:
             self.topk_ids = self.scratch.topk_ids
+            self.topk_ids_i64 = self.scratch.topk_ids_i64
             self.topk_weights = self.scratch.topk_weights
 
         layer.w13_weight.data = w13_nz
@@ -618,6 +625,7 @@ class TpMegaMoEExperts:
             scale.view(torch.uint8).copy_(mx_scale.view(torch.uint8).reshape(count, self.hidden // 32))
 
         routed_ids = self.topk_ids[:count]
+        routed_ids_i64 = self.topk_ids_i64[:count]
         routed_weights = self.topk_weights[:count]
         routed_scale = float(getattr(layer, "ascend_megamoe_fold_scale", 1.0))
 
@@ -634,8 +642,11 @@ class TpMegaMoEExperts:
                 bias=gate.e_score_correction_bias,
                 image_bias=image_bias,
                 image_token_mask=image_token_mask if image_bias is not None else None,
-                out=(routed_ids, routed_weights),
+                out=(routed_ids_i64, routed_weights),
             )
+            # bf16_mega_gate requires int64 out[0], while tp_megamoe requires int32.
+            # Copy in-place between pre-allocated scratch buffers so ACLGraph stays capture-safe.
+            routed_ids.copy_(routed_ids_i64)
         else:
             assert topk_ids_win is not None and topk_weights_win is not None
             routed_ids.copy_(topk_ids_win)
