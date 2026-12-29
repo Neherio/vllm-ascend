@@ -673,6 +673,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
     def _needs_final_output_reduction(self) -> bool:
         # Keep this policy static across graph capture and replay.
+        routed = getattr(self, "routed_experts", None)
+        if routed is not None and getattr(routed, "_tp_megamoe", None) is not None:
+            return False
         return (
             not self.moe_config.is_sequence_parallel
             and not self._should_reduce_routed_before_combine()

@@ -162,6 +162,9 @@ def _maybe_pad_and_reduce_impl(x: torch.Tensor) -> torch.Tensor:
 
 def _routed_output_is_reduced(layer_name: str) -> bool:
     runner = get_forward_context().no_compile_layers[layer_name]
+    routed = getattr(runner, "routed_experts", None)
+    if routed is not None and getattr(routed, "_tp_megamoe", None) is not None:
+        return True
     is_sequence_parallel = runner.moe_config.is_sequence_parallel
     comm = get_moe_comm_type_for_layer(_EXTRA_CTX, layer_name)
     return comm in {

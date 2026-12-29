@@ -438,5 +438,41 @@ class TestTpMegaMoE(unittest.TestCase):
         shared.validate_consistency()
 
 
+    def test_tp_megamoe_skips_duplicate_final_all_reduce(self):
+        from vllm_ascend.ascend_forward_context import MoECommType
+        from vllm_ascend.ops import register_custom_ops as custom_ops
+        from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
+
+        moe_cfg = _make_moe_config(is_sequence_parallel=False, tp_size=8)
+        moe_cfg.is_sequence_parallel = False
+        moe_cfg.tp_group = SimpleNamespace(world_size=8)
+
+        runner = AscendMoERunner.__new__(AscendMoERunner)
+        torch.nn.Module.__init__(runner)
+        runner.layer_name = "layer.2.mlp.experts"
+        runner.moe_config = moe_cfg
+        runner.routed_output_transform = None
+        runner.ascend_shared_experts = None
+        runner.routed_experts = SimpleNamespace(_tp_megamoe=object())
+
+        self.assertTrue(runner._fused_output_is_reduced)
+        self.assertFalse(runner._needs_final_output_reduction())
+
+        ctx = SimpleNamespace(
+            additional_kwargs={"moe_comm_type": MoECommType.ALLGATHER},
+            no_compile_layers={runner.layer_name: runner},
+        )
+        states = torch.full((2, 4), 3.0)
+        with (
+            patch.object(custom_ops, "get_forward_context", return_value=ctx),
+            patch.object(custom_ops, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+            patch.object(custom_ops, "get_moe_comm_type_for_layer", return_value=MoECommType.ALLGATHER),
+            patch.object(custom_ops, "_tensor_model_parallel_all_reduce_inplace", side_effect=AssertionError("duplicate AR")),
+        ):
+            self.assertTrue(custom_ops._routed_output_is_reduced(runner.layer_name))
+            custom_ops._maybe_all_reduce_tensor_model_parallel_impl(states, runner.layer_name)
+        self.assertTrue(torch.all(states == 3.0))
+
+
 if __name__ == "__main__":
     unittest.main()
