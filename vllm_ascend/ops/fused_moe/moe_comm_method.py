@@ -260,6 +260,12 @@ class AllGatherCommImpl(MoECommMethod):
     def _get_prepare_finalize(self):
         return PrepareAndFinalizeWithAllGather(self.moe_config)
 
+    def fused_experts(self, fused_experts_input: MoEFusedExpertsInput, quant_method=None):
+        tp_fused_moe = getattr(fused_experts_input.layer, "_tp_fused_moe", None)
+        if tp_fused_moe is not None and self.lora_context is None:
+            return tp_fused_moe.apply(fused_experts_input)
+        return super().fused_experts(fused_experts_input, quant_method=quant_method)
+
 
 class MC2CommImpl(MoECommMethod):
     """This implementation is for the scenarios listed below:

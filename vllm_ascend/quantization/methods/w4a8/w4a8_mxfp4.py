@@ -188,9 +188,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         )
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
-        # With 32-channel MXFP groups, routed GMM2 requires a reduction width
-        # divisible by 64. Both SILU and SiTU feed this down projection.
+        # With 32-channel MXFP groups, legacy routed GMM2 requires a reduction
+        # width divisible by 64, whereas the generic Ascend 950 FlashInfer
+        # TP-Fused-MoE backend supports any multiple of 32 via odd-K32 padding.
         if self.group_size == 32 and intermediate_size_per_partition % 64:
+            from vllm_ascend.ops.fused_moe.tp_fused_moe import can_use_tp_fused_moe_shape
+
+            if can_use_tp_fused_moe_shape(layer, intermediate_size_per_partition):
+                return
             raise ValueError(
                 "W4A8-MXFP4 routed expert kernels require the per-rank intermediate size "
                 f"to be divisible by 64 for group size 32, but got {intermediate_size_per_partition}. "
@@ -358,6 +363,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer._deepgemm_mega_moe = DeepGemmExperts(layer)
             layer._mxfp4_transformed = True
             return
+        if self.group_size == 32:
+            from vllm_ascend.ops.fused_moe.tp_fused_moe import TpFusedMoEExperts, should_use_tp_fused_moe
+
+            if should_use_tp_fused_moe(layer):
+                layer._tp_fused_moe = TpFusedMoEExperts(layer)
+                layer._mxfp4_transformed = True
+                return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
         self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())

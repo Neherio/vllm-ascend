@@ -160,15 +160,24 @@ def _maybe_pad_and_reduce_impl(x: torch.Tensor) -> torch.Tensor:
     return x.clone(memory_format=torch.contiguous_format) if output is x else output
 
 
-def _routed_output_is_reduced(layer_name: str) -> bool:
+def _routed_output_is_reduced(layer_name: str, num_tokens: int | None = None) -> bool:
     runner = get_forward_context().no_compile_layers[layer_name]
     is_sequence_parallel = runner.moe_config.is_sequence_parallel
     comm = get_moe_comm_type_for_layer(_EXTRA_CTX, layer_name)
-    return comm in {
+    if comm in {
         MoECommType.MC2,
         MoECommType.ALLTOALL,
         MoECommType.FUSED_MC2,
-    } or (comm == MoECommType.ALLGATHER and is_sequence_parallel)
+    }:
+        return True
+    if comm == MoECommType.ALLGATHER:
+        if is_sequence_parallel:
+            return True
+        routed_experts = getattr(runner, "routed_experts", runner)
+        tp_backend = getattr(routed_experts, "_tp_fused_moe", None)
+        if tp_backend is not None and tp_backend.uses_symm_allreduce(num_tokens):
+            return True
+    return False
 
 
 def _tensor_model_parallel_all_reduce_inplace(tensor: torch.Tensor) -> None:
@@ -189,7 +198,7 @@ def _maybe_all_reduce_tensor_model_parallel_impl(
     layer_name: str,
 ) -> None:
     """Reduce routed output in place only if dispatch has not already reduced it."""
-    if _routed_output_is_reduced(layer_name):
+    if _routed_output_is_reduced(layer_name, states.shape[0]):
         return
     runner = get_forward_context().no_compile_layers[layer_name]
     if getattr(runner, "_shared_gate_add_returns_reduced_output", False):
@@ -207,7 +216,7 @@ def _maybe_all_reduce_shared_expert_impl(
     layer_name: str,
 ) -> None:
     """Reduce shared TP output in place when routed output is already reduced."""
-    if not _routed_output_is_reduced(layer_name):
+    if not _routed_output_is_reduced(layer_name, shared_output.shape[0]):
         return
     _tensor_model_parallel_all_reduce_inplace(shared_output)
 

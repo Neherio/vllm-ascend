@@ -919,11 +919,19 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 milestones.routed_finalize_done = torch.npu.current_stream().record_event()
 
             fuse_gate_add = self._shared_gate_add_enabled
+            tp_fused_moe = getattr(self.routed_experts, "_tp_fused_moe", None)
+            tp_fused_reduced = (
+                tp_fused_moe is not None
+                and get_moe_comm_type_for_layer(_EXTRA_CTX, getattr(self, "layer_name", None))
+                == MoECommType.ALLGATHER
+                and tp_fused_moe.uses_symm_allreduce(routed_out.shape[0])
+            )
             if (
                 fuse_gate_add
                 and self.ascend_shared_experts.parallel_mode()
                 is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
                 and not self._fused_output_is_reduced
+                and not tp_fused_reduced
             ):
                 # forward_impl queued routed work on the current stream, so
                 # keep its reduction on that producer stream as well. Shared
